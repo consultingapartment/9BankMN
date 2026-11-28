@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 fetch_prices.py — 5 банкны (SBM, XAC, TDB, GLMT, KHAN) арилжааны түүхийг
-open.mse.mn/securities/-ээс татаж, data/price_data.json-той нэгтгэнэ.
+open.mse.mn/securities/{ID}/tab/tradeinfo-оос татаж, data/price_data.json-той нэгтгэнэ.
 
 Компанийн ID (open.mse.mn/securities/{ID}):
     564 = Төрийн банк (SBM)
@@ -15,17 +15,15 @@ open.mse.mn/securities/-ээс татаж, data/price_data.json-той нэгт�
     python3 scripts/fetch_prices.py            # бүрэн түүхийг татаж нэгтгэнэ
     python3 scripts/fetch_prices.py --check     # татахгүй, зөвхөн одоогийн байдлыг хэвлэнэ
 """
-import re
 import sys
 import json
 import time
 from pathlib import Path
-from datetime import datetime
 
 import requests
 from bs4 import BeautifulSoup
 
-BASE_URL = "https://open.mse.mn/securities/"
+BASE_URL = "https://open.mse.mn"
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DATA_FILE = REPO_ROOT / "data" / "price_data.json"
 
@@ -39,56 +37,171 @@ BANKS = {
 
 HEADERS = {
     "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                    "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"),
+                   "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"),
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "mn,en;q=0.5",
-    "Referer": BASE_URL,
 }
 
 SESSION = requests.Session()
 SESSION.headers.update(HEADERS)
 
-# № Ханш Арилжигдсан Дээд Доод Нээлт Хаалт Ширхэг Үнийн дүн Огноо
-ROW_PATTERN = re.compile(
-    r"(\d+)\s+([\d,]+(?:\.\d+)?)\s+([\d,]+(?:\.\d+)?)\s+"
-    r"([\d,]+(?:\.\d+)?)\s+([\d,]+(?:\.\d+)?)\s+([\d,]+)\s+"
-    r"[\d,]*(?:\.\d+)?\s+(\d{4}-\d{2}-\d{2})"
-)
+
+def init_session_token(company_id: int) -> str:
+    page_url = f"{BASE_URL}/securities/{company_id}"
+    r_page = SESSION.get(page_url, timeout=30)
+    r_page.raise_for_status()
+
+    r_tok = SESSION.post(
+        f"{BASE_URL}/api/auth/session-token",
+        headers={
+            "Accept": "*/*",
+            "Origin": BASE_URL,
+            "Referer": page_url,
+            "Content-Length": "0",
+        },
+        timeout=30,
+    )
+    if r_tok.status_code == 403:
+        print(f"  [DEBUG] session-token 403 буцаалаа | body={r_tok.text[:300]!r}")
+    r_tok.raise_for_status()
+
+    token = ""
+    try:
+        payload = r_tok.json()
+        if isinstance(payload, dict) and payload.get("success") is True and payload.get("token"):
+            token = str(payload["token"])
+    except ValueError:
+        pass
+
+    if not token:
+        token = SESSION.cookies.get("mseSessionToken", "")
+
+    if token and "mseSessionToken" not in SESSION.cookies:
+        SESSION.cookies.set("mseSessionToken", token, domain="open.mse.mn", path="/")
+
+    if not token:
+        print(
+            f"  [DEBUG] session-token олдсонгүй | status={r_tok.status_code} "
+            f"cookies={list(SESSION.cookies.keys())} body={r_tok.text[:300]!r}"
+        )
+    return token
 
 
-def fetch_company_history(company_id: int) -> list[dict]:
-    url = f"{BASE_URL}{company_id}"
-    resp = SESSION.get(url, timeout=30)
-    resp.raise_for_status()
+def is_session_required(resp: requests.Response) -> bool:
+    if resp.status_code != 403:
+        return False
+    try:
+        body = resp.json()
+        return isinstance(body, dict) and body.get("status") == "SESSION_REQUIRED"
+    except ValueError:
+        return False
 
-    soup = BeautifulSoup(resp.text, "html.parser")
-    text = soup.get_text(" ", strip=True)
 
+def parse_chart_data(soup: BeautifulSoup) -> list[dict]:
+    el = soup.find("div", id="chart-data")
+    if not el:
+        return []
+    raw = el.get("data-trading-histories")
+    if not raw:
+        return []
+
+    items = json.loads(raw)
     records, seen = [], set()
-    for m in ROW_PATTERN.finditer(text):
+    for item in items:
+        if item.get("MDSubOrderBookType") and item["MDSubOrderBookType"] != "Regular":
+            continue
+        date = str(item.get("dates") or "").strip()[:10]
+        if not date or date in seen:
+            continue
         try:
-            high = float(m.group(2).replace(",", ""))
-            low = float(m.group(3).replace(",", ""))
-            open_ = float(m.group(4).replace(",", ""))
-            close = float(m.group(5).replace(",", ""))
-            vol = float(m.group(6).replace(",", ""))
-            date = m.group(7)
-        except ValueError:
+            open_ = float(item["OpeningPrice"])
+            high = float(item["HighPrice"])
+            low = float(item["LowPrice"])
+            close = float(item["ClosingPrice"])
+            vol = float(item["Volume"])
+        except (KeyError, TypeError, ValueError):
             continue
         if open_ == 0 and close == 0:  # block trade — candlestick-ыг гажуудуулна
             continue
-        if date in seen:
+        seen.add(date)
+        records.append({
+            "date": date,
+            "open": open_,
+            "high": high,
+            "low": low,
+            "close": close,
+            "volume": vol,
+        })
+    return records
+
+
+def parse_history_table(soup: BeautifulSoup) -> list[dict]:
+    table = soup.find("table", id="trading_history_table")
+    if not table:
+        return []
+
+    records, seen = [], set()
+    for tr in table.select("tbody tr.trading-history-row"):
+        tds = [td.get_text(strip=True) for td in tr.find_all("td")]
+        if len(tds) < 6:
+            continue
+        date = tds[1]
+        if not date or date in seen:
+            continue
+        try:
+            open_ = float(tds[2].replace(",", ""))
+            close = float(tds[3].replace(",", ""))
+            low_str, high_str = [p.strip() for p in tds[4].split("-", 1)]
+            low = float(low_str.replace(",", ""))
+            high = float(high_str.replace(",", ""))
+            vol = float(tds[5].replace(",", ""))
+        except ValueError:
+            continue
+        if open_ == 0 and close == 0:
             continue
         seen.add(date)
-        records.append({"date": date, "open": open_, "high": high,
-                         "low": low, "close": close, "volume": vol})
+        records.append({
+            "date": date,
+            "open": open_,
+            "high": high,
+            "low": low,
+            "close": close,
+            "volume": vol,
+        })
+    return records
+
+
+def fetch_company_history(company_id: int, token: str) -> tuple[list[dict], str]:
+    page_url = f"{BASE_URL}/securities/{company_id}"
+    tab_url = f"{page_url}/tab/tradeinfo"
+
+    def _get(tok: str) -> requests.Response:
+        req_headers = {"Accept": "*/*", "Referer": page_url}
+        if tok:
+            req_headers["X-Session-Token"] = tok
+        return SESSION.get(tab_url, headers=req_headers, timeout=30)
+
+    if not token:
+        token = init_session_token(company_id)
+
+    resp = _get(token)
+    if is_session_required(resp) or resp.status_code == 401:
+        token = init_session_token(company_id)
+        resp = _get(token)
+
+    resp.raise_for_status()
+
+    soup = BeautifulSoup(resp.text, "html.parser")
+    records = parse_chart_data(soup)
+    if not records:
+        records = parse_history_table(soup)
 
     if not records:
-        print(f"  [DEBUG] status={resp.status_code} final_url={resp.url} raw_len={len(resp.text)}")
-        print(f"  [DEBUG] text_sample={text[:500]!r}")
+        print(f"  [DEBUG] status={resp.status_code} url={resp.url} len={len(resp.text)}")
+        print(f"  [DEBUG] body_sample={resp.text[:500]!r}")
 
     records.sort(key=lambda r: r["date"])
-    return records
+    return records, token
 
 
 def load_existing() -> dict:
@@ -110,9 +223,14 @@ def to_columnar(records: list[dict]) -> dict:
 
 def from_columnar(col: dict) -> list[dict]:
     n = len(col.get("date", []))
-    return [{"date": col["date"][i], "open": col["open"][i], "high": col["high"][i],
-              "low": col["low"][i], "close": col["close"][i], "volume": col["volume"][i]}
-             for i in range(n)]
+    return [{
+        "date": col["date"][i],
+        "open": col["open"][i],
+        "high": col["high"][i],
+        "low": col["low"][i],
+        "close": col["close"][i],
+        "volume": col["volume"][i],
+    } for i in range(n)]
 
 
 def merge(old: list[dict], new: list[dict]):
@@ -136,10 +254,18 @@ def run_fetch():
     price = load_existing()
     total_added = 0
     any_error = False
+
+    first_id = next(iter(BANKS.values()))["id"]
+    try:
+        token = init_session_token(first_id)
+    except Exception as e:
+        print(f"⚠ Сешн токен авахад алдаа гарлаа: {e}")
+        token = ""
+
     for bank, info in BANKS.items():
         print(f"→ {bank} ({info['ticker']}, id={info['id']}) татаж байна...")
         try:
-            history = fetch_company_history(info["id"])
+            history, token = fetch_company_history(info["id"], token)
         except Exception as e:
             print(f"  ⚠ Алдаа: {e}")
             any_error = True
