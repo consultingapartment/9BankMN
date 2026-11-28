@@ -49,5 +49,5 @@ jobs:
       - name: Fail the run if fetch had errors
         if: steps.fetch.outcome == 'failure'
         run: |
-          echo "⚠️ fetch_prices.py алдаатай дууссан — old.mse.mn-ийн бүтэц өөрчлөгдсөн эсэхийг шалгана уу."
+          echo "⚠️ fetch_prices.py алдаатай дууссан — алдааг шалгана уу."
           exit 1
