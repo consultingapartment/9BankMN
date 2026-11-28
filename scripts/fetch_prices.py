@@ -1,18 +1,14 @@
 #!/usr/bin/env python3
 """
 fetch_prices.py — 5 банкны (SBM, XAC, TDB, GLMT, KHAN) арилжааны түүхийг
-open.mse.mn/securities-ээс татаж, data/price_data.json-той нэгтгэнэ.
+open.mse.mn/securities/-ээс татаж, data/price_data.json-той нэгтгэнэ.
 
-Компанийн ID (open.mse.mn/securities/{ID}) = ҮЦ код өөрөө:
+Компанийн ID (open.mse.mn/securities/{ID}):
     564 = Төрийн банк (SBM)
     568 = ХасБанк (XAC)
     567 = ХХБ (TDB)
     562 = Голомт (GLMT)
     563 = Хаан банк (KHAN)
-(2026 оны 9-р сард Claude-аар шууд баталгаажуулсан: 562, 563, 567, 568 амжилттай
-татагдсан бөгөөд яг ҮЦ кодтойгоо тэнцүү болохыг харсан. 564 (SBM) мөн адил
-хэв маягтай тул итгэлтэй, гэхдээ шууд fetch-ээр батлаагүй тул ажиллуулсны дараа
-`--check` горимоор эхний удаад заавал шалгана уу.)
 
 Ажиллуулах:
     pip install -r requirements.txt
@@ -64,7 +60,9 @@ def fetch_company_history(company_id: int) -> list[dict]:
     url = f"{BASE_URL}{company_id}"
     resp = SESSION.get(url, timeout=30)
     resp.raise_for_status()
-    text = resp.text
+
+    soup = BeautifulSoup(resp.text, "html.parser")
+    text = soup.get_text(" ", strip=True)
 
     records, seen = [], set()
     for m in ROW_PATTERN.finditer(text):
@@ -84,6 +82,10 @@ def fetch_company_history(company_id: int) -> list[dict]:
         seen.add(date)
         records.append({"date": date, "open": open_, "high": high,
                          "low": low, "close": close, "volume": vol})
+
+    if not records:
+        print(f"  [DEBUG] status={resp.status_code} final_url={resp.url} raw_len={len(resp.text)}")
+        print(f"  [DEBUG] text_sample={text[:500]!r}")
 
     records.sort(key=lambda r: r["date"])
     return records
