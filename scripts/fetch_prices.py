@@ -46,7 +46,7 @@ HEADERS = {
                     "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"),
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "mn,en;q=0.5",
-    "Referer": f"{BASE_URL}/mn",
+    "Referer": BASE_URL,
 }
 
 SESSION = requests.Session()
@@ -61,7 +61,7 @@ ROW_PATTERN = re.compile(
 
 
 def fetch_company_history(company_id: int) -> list[dict]:
-    url = f"{BASE_URL}/mn/company/{company_id}"
+    url = f"{BASE_URL}{company_id}"
     resp = SESSION.get(url, timeout=30)
     resp.raise_for_status()
     text = resp.text
