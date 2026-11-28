@@ -35,11 +35,19 @@ BANKS = {
     "Хаан банк":   {"ticker": "KHAN", "id": 563},
 }
 
+UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
 HEADERS = {
-    "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                   "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"),
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "Accept-Language": "mn,en;q=0.5",
+    "User-Agent": UA,
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9,mn;q=0.8",
+    "DNT": "1",
+    "sec-ch-ua": '"Chromium";v="131", "Not_A Brand";v="24", "Google Chrome";v="131"',
+    "sec-ch-ua-mobile": "?0",
+    "sec-ch-ua-platform": '"Windows"',
 }
 
 SESSION = requests.Session()
@@ -48,7 +56,17 @@ SESSION.headers.update(HEADERS)
 
 def init_session_token(company_id: int) -> str:
     page_url = f"{BASE_URL}/securities/{company_id}"
-    r_page = SESSION.get(page_url, timeout=30)
+    r_page = SESSION.get(
+        page_url,
+        headers={
+            "Sec-Fetch-Dest": "document",
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Site": "none",
+            "Sec-Fetch-User": "?1",
+            "Upgrade-Insecure-Requests": "1",
+        },
+        timeout=30,
+    )
     r_page.raise_for_status()
 
     r_tok = SESSION.post(
@@ -57,12 +75,19 @@ def init_session_token(company_id: int) -> str:
             "Accept": "*/*",
             "Origin": BASE_URL,
             "Referer": page_url,
-            "Content-Length": "0",
+            "Sec-Fetch-Dest": "empty",
+            "Sec-Fetch-Mode": "cors",
+            "Sec-Fetch-Site": "same-origin",
         },
         timeout=30,
     )
-    if r_tok.status_code == 403:
-        print(f"  [DEBUG] session-token 403 буцаалаа | body={r_tok.text[:300]!r}")
+    if r_tok.status_code >= 400:
+        print(
+            f"  [DEBUG] session-token алдаа | status={r_tok.status_code} "
+            f"content_type={r_tok.headers.get('Content-Type')!r} "
+            f"page_cookies={list(SESSION.cookies.keys())}"
+        )
+        print(f"  [DEBUG] body={r_tok.text[:1000]!r}")
     r_tok.raise_for_status()
 
     token = ""
@@ -176,19 +201,24 @@ def fetch_company_history(company_id: int, token: str) -> tuple[list[dict], str]
     tab_url = f"{page_url}/tab/tradeinfo"
 
     def _get(tok: str) -> requests.Response:
-        req_headers = {"Accept": "*/*", "Referer": page_url}
+        req_headers = {
+            "Accept": "*/*",
+            "Referer": page_url,
+            "Sec-Fetch-Dest": "empty",
+            "Sec-Fetch-Mode": "cors",
+            "Sec-Fetch-Site": "same-origin",
+        }
         if tok:
             req_headers["X-Session-Token"] = tok
         return SESSION.get(tab_url, headers=req_headers, timeout=30)
-
-    if not token:
-        token = init_session_token(company_id)
 
     resp = _get(token)
     if is_session_required(resp) or resp.status_code == 401:
         token = init_session_token(company_id)
         resp = _get(token)
 
+    if resp.status_code >= 400:
+        print(f"  [DEBUG] tradeinfo алдаа | status={resp.status_code} body={resp.text[:500]!r}")
     resp.raise_for_status()
 
     soup = BeautifulSoup(resp.text, "html.parser")
@@ -260,7 +290,7 @@ def run_fetch():
         token = init_session_token(first_id)
     except Exception as e:
         print(f"⚠ Сешн токен авахад алдаа гарлаа: {e}")
-        token = ""
+        sys.exit(2)
 
     for bank, info in BANKS.items():
         print(f"→ {bank} ({info['ticker']}, id={info['id']}) татаж байна...")
