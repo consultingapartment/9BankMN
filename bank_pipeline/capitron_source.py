@@ -7,22 +7,19 @@ REST API-аас олж, татаж, (шошго -> утга) болгон зад
     https://www.capitronbank.mn/admin//wp-json/wp/v2/posts?_embed=true&categories=43&per_page=100
     https://www.capitronbank.mn/admin//wp-json/wp/v2/posts?_embed=true&categories=44&per_page=100
 
-Нийтлэл (post) бүрээс:
-    • гарчиг/агуулга/файлын нэрээс тайлант УЛИРЛЫГ тодорхойлно
-      ("2026 оны II улирал", "2-р улирал", "2026.06.30", "6 сарын 30", "хагас жил",
-       "жилийн эцсийн/аудитлагдсан" → Q4 гэх мэт)
-    • .pdf/.xlsx/.xls хавсралтыг ХААНА ч байсан (content-ийн <a>, <iframe>, _embedded
-      media, acf талбар, /wp/v2/media?parent=) рекурсиваар олно
-    • Excel бол bank_financials_bot-ийн задлагчаар, PDF бол мөр бүрийн
-      "шошго … тоо тоо" бүтцээр (баруун талын = тайлант үе) задална.
-      Скан (зурган) PDF-д текст байхгүй тул алгасаж, мэдэгдэнэ.
+Хоёр хэлбэрийг хоёуланг нь зэрэг шалгаж, ХАМГИЙН ШИНЭ улирлыг сонгоно:
+    1. Нийтлэлийн HTML хүснэгт (ангилал 44: "Балансын зүйл | 2026.I | 2026.II | 2026.III")
+       — толгойн баганын ЯГ индексээр уншина (нэмэлт "Өөрчлөлт" багана эсвэл хоосон
+       2026.IV толгой байсан ч өмнөх улирлууд эвдрэхгүй).
+    2. .pdf/.xlsx/.xls хавсралт (content, _embedded, acf, media)
+       — хэрэв Q4/аудитлагдсан тайлан PDF/XLSX хэлбэрээр түрүүлж гарсан бол хуучин
+       HTML хүснэгтэнд дарагдахгүй, шинэ хавсралтыг автоматаар авна.
 
-Бие даан ажиллуулах (сүлжээтэй компьютер дээр):
-    python3 capitron_source.py --list                 # олдсон бүх тайлан, улирал, файл
-    python3 capitron_source.py --latest --out reports # сүүлийн улирлыг татаж, задлаад хадгална
-    python3 capitron_source.py --dump-json resp.json  # API хариуг файлд (алдаа шалгахад)
-    python3 capitron_source.py --from-json resp.json --list   # сүлжээгүй, хадгалсан хариугаар
-Pipeline (quarterly_pipeline.py) үүнийг автоматаар дууддаг.
+Бие даан ажиллуулах:
+    python3 capitron_source.py --list
+    python3 capitron_source.py --latest --out reports
+    python3 capitron_source.py --dump-json resp.json
+    python3 capitron_source.py --from-json resp.json --list
 """
 from __future__ import annotations
 
@@ -30,6 +27,7 @@ import argparse
 import hashlib
 import html
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -49,7 +47,7 @@ HEADERS = {
     "accept-language": "mn,en-US;q=0.9,en;q=0.8",
     "referer": SITE + "/about/20?lang=&type=about",
     "user-agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                   "(KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36"),
+                   "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"),
 }
 FILE_RE = re.compile(r"https?://[^\s\"'<>()]+?\.(?:pdf|xlsx|xls)(?:\?[^\s\"'<>]*)?", re.I)
 REL_FILE_RE = re.compile(r"""(?:href|src|data)\s*=\s*["']([^"']+?\.(?:pdf|xlsx|xls)(?:\?[^"']*)?)["']""", re.I)
@@ -57,10 +55,11 @@ REL_FILE_RE = re.compile(r"""(?:href|src|data)\s*=\s*["']([^"']+?\.(?:pdf|xlsx|x
 
 # ── HTTP ──────────────────────────────────────────────────────────────────
 def http_get(url: str, timeout: int = 60):
-    r = bot._SESSION.get(url, headers=HEADERS, timeout=timeout)
+    """bot.safe_get ашиглан Retry + SSLError нөөцтэй татна; /admin// алдаа өгвөл
+    /admin/ хувилбараар дахин оролдоно."""
+    r = bot.safe_get(url, headers=HEADERS, timeout=timeout)
     if r.status_code >= 400 and "/admin//" in url:
-        # Зарим сервер давхар "//"-г хүлээж авдаггүй — нэг "/"-тэйгээр дахин оролдоно
-        r = bot._SESSION.get(url.replace("/admin//", "/admin/"), headers=HEADERS, timeout=timeout)
+        r = bot.safe_get(url.replace("/admin//", "/admin/"), headers=HEADERS, timeout=timeout)
     r.raise_for_status()
     return r
 
@@ -74,9 +73,13 @@ def fetch_posts(category: int) -> list[dict]:
         if not isinstance(batch, list):
             break
         for p in batch:
-            p["_category"] = category
-        posts += batch
-        total_pages = int(r.headers.get("X-WP-TotalPages", "1") or 1)
+            if isinstance(p, dict):
+                p["_category"] = category
+                posts.append(p)
+        try:
+            total_pages = int(r.headers.get("X-WP-TotalPages", "1") or 1)
+        except (TypeError, ValueError):
+            total_pages = 1
         if page >= total_pages or not batch:
             break
         page += 1
@@ -86,7 +89,7 @@ def fetch_posts(category: int) -> list[dict]:
 def fetch_media_children(post_id: int) -> list[str]:
     try:
         r = http_get(f"{API}/media?parent={post_id}&per_page=100")
-        return [m.get("source_url", "") for m in r.json() if isinstance(m, dict)]
+        return [m.get("source_url", "") for m in r.json() if isinstance(m, dict) and m.get("source_url")]
     except Exception:  # noqa: BLE001
         return []
 
@@ -168,12 +171,7 @@ def detect_period(*texts: str) -> tuple[int, int] | None:
 def list_reports(posts: list[dict] | None = None, with_media: bool = True) -> list[dict]:
     """[{period, title, date, category, files, audited, post_id}] — шинэ нь эхэндээ."""
     if posts is None:
-        posts = []
-        for c in CATEGORIES:
-            try:
-                posts += fetch_posts(c)
-            except Exception as e:  # noqa: BLE001
-                print(f"  ⚠ Капитрон ангилал {c}: {e}")
+        posts = fetch_all_posts()
     out = []
     for p in posts:
         files = post_files(p)
@@ -185,40 +183,46 @@ def list_reports(posts: list[dict] | None = None, with_media: bool = True) -> li
         for f in files:
             per_file[f] = detect_period(Path(f.split("?")[0]).name) or detect_period(title, text)
         period = detect_period(title) or detect_period(text) or next((v for v in per_file.values() if v), None)
-        out.append({"post_id": p.get("id"), "title": title.strip(), "date": p.get("date"),
-                    "category": p.get("_category"), "period": period, "files": per_file,
-                    "audited": bool(re.search(r"аудит", title + " " + text, re.I)), "link": p.get("link")})
+        out.append({
+            "post_id": p.get("id"),
+            "title": title.strip(),
+            "date": p.get("date"),
+            "category": p.get("_category"),
+            "period": period,
+            "files": per_file,
+            "audited": bool(re.search(r"аудит", title + " " + text, re.I)),
+            "link": p.get("link"),
+        })
     out.sort(key=lambda r: (r["period"] or (0, 0), r["date"] or ""), reverse=True)
     return out
 
 
 # ── Файл задлах ───────────────────────────────────────────────────────────
 NUM_TOKEN = r"\(?-?\d{1,3}(?:[ ,]\d{3})*(?:\.\d+)?\)?|\(?-?\d+(?:\.\d+)?\)?|-"
-LINE_RE = re.compile(rf"^\s*(?:[\d.]+\s+)?(?P<label>[^\d()\-][^\d]*?[А-Яа-яӨөҮүЁё)][^\d]*?)\s+(?P<nums>(?:(?:{NUM_TOKEN})\s*)+)$")
+LINE_RE = re.compile(
+    rf"^\s*(?:[\d.]+\s+)?(?P<label>[^\d()\-][^\d]*?[А-Яа-яӨөҮүЁё)][^\d]*?)\s+(?P<nums>(?:(?:{NUM_TOKEN})\s*)+)$"
+)
 
 
 def _split_nums(s: str) -> list[float | None]:
     toks = re.findall(NUM_TOKEN, s)
-    vals = []
-    for t in toks:
-        vals.append(bot.parse_numeric_cell(t.replace(" ", "")))
-    return vals
+    return [bot.parse_numeric_cell(t.replace(" ", "")) for t in toks]
 
 
 def parse_pdf(path: Path) -> dict[str, float]:
-    """Текст давхаргатай PDF-ийн мөр бүрээс 'шошго … тоо тоо' -> баруун талын тоо.
-    (Монголбанкны маягтад баруун багана нь тайлант үеийн үлдэгдэл/дүн байдаг —
-    Excel задлагчтай ижил дүрэм.)"""
+    """Текст давхаргатай PDF-ийн хүснэгт ба мөрүүдээс (шошго -> баруун талын утга) задална."""
     import pdfplumber
     raw: dict[str, float] = {}
-    seen = set()
+    seen: set[str] = set()
     with pdfplumber.open(path) as pdf:
         for page in pdf.pages:
-            # Хүснэгтийг эхлээд оролдоно (багана тодорхой бол хамгийн найдвартай)
             for tbl in page.extract_tables() or []:
                 for row in tbl:
                     cells = [c for c in row if c not in (None, "")]
-                    lab = next((c for c in cells if isinstance(c, str) and bot.CYRILLIC_RE.search(c) and len(c.strip()) > 3), None)
+                    lab = next(
+                        (c for c in cells if isinstance(c, str) and bot.CYRILLIC_RE.search(c) and len(c.strip()) > 3),
+                        None,
+                    )
                     if not lab:
                         continue
                     nums = [bot.parse_numeric_cell(str(c).replace(" ", "")) for c in cells[cells.index(lab) + 1:]]
@@ -245,22 +249,57 @@ def _add(raw, seen, label, nums):
     raw[label] = nums[-1]
 
 
-def parse_file(path: Path) -> dict[str, float]:
+def parse_file(path: Path, period: tuple[int, int] | None = None) -> dict[str, float]:
+    path = Path(path)
+    ext = path.suffix.lower()
+    if ext in (".html", ".htm"):
+        return parse_html(path.read_text(encoding="utf-8", errors="replace"), period=period)
+    if ext == ".json":
+        per = posts_table_periods(json.loads(path.read_text(encoding="utf-8")))
+        if not per:
+            return {}
+        if period is not None:
+            return adapt_to_sheet(per[period]["raw"]) if period in per else {}
+        return adapt_to_sheet(per[max(per)]["raw"])
+    return _parse_file_binary(path)
+
+
+def _parse_file_binary(path: Path) -> dict[str, float]:
     if path.suffix.lower() == ".pdf":
         return parse_pdf(path)
     import pandas as pd
     raw: dict[str, float] = {}
-    xls = pd.ExcelFile(path)
-    for sh in xls.sheet_names:
-        bot.extract_sheet_labels(pd.read_excel(xls, sheet_name=sh, header=None), raw)
+    with pd.ExcelFile(path) as xls:
+        for sh in xls.sheet_names:
+            bot.extract_sheet_labels(pd.read_excel(xls, sheet_name=sh, header=None), raw)
     bot.aggregate_npl_categories(raw)
     return raw
 
 
+def _excel_file_dates(path: Path) -> set[tuple[int, int]]:
+    """Татаж авсан .xls/.xlsx файлын доторх бодит улирлын огноог шалгана."""
+    import pandas as pd
+    found: set[tuple[int, int]] = set()
+    try:
+        with pd.ExcelFile(path) as xls:
+            for sh in xls.sheet_names:
+                df = pd.read_excel(xls, sheet_name=sh, header=None, nrows=15)
+                txt = " ".join(str(v) for v in df.values.ravel() if isinstance(v, str))
+                for v in df.values.ravel():
+                    if hasattr(v, "year") and hasattr(v, "month"):
+                        txt += f" {v.year}/{v.month}/{getattr(v, 'day', 1)}"
+                for y, mth, d in re.findall(r"(20\d\d)\s*[./-]\s*(\d{1,2})\s*[./-]\s*(\d{1,2})", txt):
+                    q = QEND.get((int(mth), int(d)))
+                    if q:
+                        found.add((int(y), q))
+    except Exception:  # noqa: BLE001
+        pass
+    return found
+
+
 def adapt_to_sheet(raw: dict[str, float]) -> dict[str, float]:
-    """Капитрон sheet-ийн өвөрмөц мөрүүдэд (master-ийг аудитын тайлангаас
-    бүтээсэн тул стандарт маягтаас өөр нэртэй) эх тайлангийн мөрийг нэгтгэнэ.
-    Аль хэдийн байгаа шошгыг дарахгүй."""
+    """Капитрон sheet-ийн өвөрмөц мөрүүдэд эх тайлангийн мөрийг нэгтгэнэ.
+    Аль хэдийн байгаа шошгыг дарахгүй (idempotent)."""
     out = dict(raw)
     low = {bot.normalize_row_label(k): v for k, v in raw.items()}
 
@@ -271,8 +310,10 @@ def adapt_to_sheet(raw: dict[str, float]) -> dict[str, float]:
         return None
 
     def put(label, val):
-        if val is not None and bot.normalize_row_label(label) not in low:
+        nl = bot.normalize_row_label(label)
+        if val is not None and nl not in low:
             out[label] = val
+            low[nl] = val
 
     cur, dep = get("харилцах"), get("хадгаламж")
     if cur is not None and dep is not None:
@@ -290,53 +331,305 @@ def adapt_to_sheet(raw: dict[str, float]) -> dict[str, float]:
     put("ӨӨРИЙН ХӨРӨНГИЙН ДҮН", get("нийт өөрийн хөрөнгө", "өөрийн хөрөнгийн дүн"))
     put("НИЙТ ӨР ТӨЛБӨРИЙН ДҮН", get("нийт өр төлбөр", "өр төлбөрийн дүн"))
     put("НИЙТ ХӨРӨНГИЙН ДҮН", get("нийт хөрөнгө", "хөрөнгийн дүн"))
+    put("Татварын өмнөх ашиг", get("татварын өмнөх ашиг алдагдал"))
+    put("Татварын дараах ашиг", get("татварын дараах ашиг алдагдал"))
     return out
 
 
+# ── Нийтлэлийн HTML хүснэгт (2026/11-д ажигласан үндсэн хэлбэр) ─────────────
+COLQ_RE = re.compile(r"(20\d\d)\s*[./\- ]?\s*(IV|III|II|I)(?![A-Za-z])", re.I)
+COLQ2_RE = re.compile(r"(20\d\d)\s*[./\- ]?\s*Q\s*([1-4])\b|\bQ\s*([1-4])\s*[./\- ]?\s*(20\d\d)", re.I)
+STATEMENT_KEYS = (
+    "балансын зүйл",
+    "нийт хөрөнгө",
+    "хөрөнгийн дүн",
+    "хүүгийн орлого",
+    "татварын дараах",
+    "орлого, зардлын",
+    "тэнцлийн",
+)
+RATIO_KEYS = ("зохистой харьцаа", "харьцааны шалгуур")
+
+
+def _col_period(text: str):
+    t = (text or "").strip()
+    m = COLQ_RE.search(t)
+    if m:
+        return int(m.group(1)), ROMAN[m.group(2).lower()]
+    m = COLQ2_RE.search(t)
+    if m:
+        return (int(m.group(1)), int(m.group(2))) if m.group(1) else (int(m.group(4)), int(m.group(3)))
+    m = re.search(r"(20\d\d)\s*[./-]\s*(\d{1,2})\s*[./-]\s*(\d{1,2})", t)
+    if m and (int(m.group(2)), int(m.group(3))) in QEND:
+        return int(m.group(1)), QEND[(int(m.group(2)), int(m.group(3)))]
+    return None
+
+
+def _cell_num(s: str):
+    s = (s or "").replace("\xa0", " ").replace("\u202f", " ").strip()
+    if "%" in s:
+        return "pct"
+    s_ns = s.replace(" ", "")
+    if re.fullmatch(r"(\d+\.){1,4}", s_ns) or re.fullmatch(r"\d+(\.\d+){2,}\.?", s_ns):
+        return None
+    return bot.parse_numeric_cell(s_ns)
+
+
+def _expand_tr(tr) -> list[str]:
+    out = []
+    for c in tr.find_all(["td", "th"]):
+        t = re.sub(r"\s+", " ", c.get_text(" ", strip=True).replace("\xa0", " ").replace("\u202f", " ")).strip()
+        try:
+            span = max(1, min(20, int(c.get("colspan") or c.get("colSpan") or 1)))
+        except (TypeError, ValueError):
+            span = 1
+        out.append(t)
+        if span > 1:
+            out.extend([""] * (span - 1))
+    return out
+
+
+def table_periods(content_html: str, context: str = "") -> dict[tuple[int, int], dict[str, float]]:
+    """Нийтлэлийн content → {(он, улирал): {шошго: утга}}.
+    Толгой мөрийн ЯГ баганын байрлалаар (col_map) уншина:
+      • Баруун талд "Өөрчлөлт" / "Өөрчлөлт %" гэх нэмэлт багана байсан ч улирлын
+        багана руу гулсахгүй;
+      • Хоосон 2026.IV толгой нэмэгдсэн ч 2026.I–2026.III мөрүүд бүрэн уншигдана."""
+    from bs4 import BeautifulSoup
+    soup = BeautifulSoup(content_html or "", "html.parser")
+    out: dict[tuple[int, int], dict[str, float]] = {}
+
+    for tbl in soup.find_all("table"):
+        ttext = tbl.get_text(" ", strip=True).lower()
+        if not any(k in ttext for k in STATEMENT_KEYS) or any(k in ttext for k in RATIO_KEYS):
+            continue
+        rows = [_expand_tr(tr) for tr in tbl.find_all("tr")]
+
+        # Толгой мөрөөс (баганын индекс -> улирал) зураглал болон шошгоны баганын индексийг олох
+        col_map: list[tuple[int, tuple[int, int]]] = []
+        hdr_label_idx: int | None = None
+        hdr_row_idx: int = -1
+        for ri, r in enumerate(rows[:4]):
+            if any(bot.CYRILLIC_RE.search(c) and len(c) > 30 for c in r):
+                continue
+            found_cols = [(ci, p) for ci, c in enumerate(r) if (p := _col_period(c)) is not None]
+            if found_cols:
+                col_map = found_cols
+                hdr_row_idx = ri
+                hdr_label_idx = next(
+                    (ci for ci, c in enumerate(r) if ci < found_cols[0][0] and bot.CYRILLIC_RE.search(c)),
+                    found_cols[0][0] - 1,
+                )
+                break
+
+        single_period = None
+        if not col_map:
+            prev = tbl.find_previous(["h1", "h2", "h3", "h4", "h5", "h6", "p", "strong"])
+            single_period = _col_period(prev.get_text(" ", strip=True) if prev else "") or detect_period(context)
+            if not single_period:
+                continue
+
+        seen: set[str] = set()
+        for ri, r in enumerate(rows):
+            if ri == hdr_row_idx:
+                continue
+            li = next((i for i, c in enumerate(r) if len(c) > 3 and bot.CYRILLIC_RE.search(c)), None)
+            if li is None:
+                continue
+            label = re.sub(r"\s*\[\(.*?\)\]|\s*\([0-9+\-– ]+\)\s*$", "", r[li]).strip(" .:")
+            n = bot.normalize_row_label(label)
+            if n in bot.SECTION_HEADER_LABELS or n in seen:
+                continue
+
+            if col_map:
+                # Шошгоны багана зөрсөн бол (жиш. толгой дугааргүй, мөр дугаартай) шилжүүлгийг тооцно
+                delta = (li - hdr_label_idx) if hdr_label_idx is not None else 0
+                row_pairs: list[tuple[tuple[int, int], float]] = []
+                has_pct = False
+                for col_idx, per in col_map:
+                    actual_idx = col_idx + delta
+                    if actual_idx <= li or actual_idx >= len(r):
+                        continue
+                    v = _cell_num(r[actual_idx])
+                    if v == "pct":
+                        has_pct = True
+                        break
+                    if isinstance(v, float):
+                        row_pairs.append((per, v))
+                if has_pct or not row_pairs:
+                    continue
+                seen.add(n)
+                for per, v in row_pairs:
+                    out.setdefault(per, {}).setdefault(label, v)
+            else:
+                vals = [_cell_num(c) for c in r[li + 1:]]
+                if "pct" in vals:
+                    continue
+                nums = [v for v in vals if isinstance(v, float)]
+                if not nums:
+                    continue
+                seen.add(n)
+                out.setdefault(single_period, {}).setdefault(label, nums[-1])
+
+    for raw in out.values():
+        bot.aggregate_npl_categories(raw)
+    return out
+
+
+def posts_table_periods(posts: list[dict]) -> dict[tuple[int, int], dict]:
+    """Бүх нийтлэлийн хүснэгтүүд → {(он, улирал): {raw, post_ids, modified}}; ижил улирлыг
+    хэд хэдэн нийтлэл агуулбал хамгийн сүүлд засварласных давуу."""
+    res: dict[tuple[int, int], dict] = {}
+    for p in sorted(posts, key=lambda x: str(x.get("modified") or ""), reverse=True):
+        content = (p.get("content") or {}).get("rendered", "") if isinstance(p.get("content"), dict) else str(p.get("content") or "")
+        title = re.sub(
+            r"<[^>]+>", "",
+            html.unescape((p.get("title") or {}).get("rendered", "") if isinstance(p.get("title"), dict) else ""),
+        )
+        for per, raw in table_periods(content, title).items():
+            slot = res.setdefault(per, {"raw": {}, "post_ids": [], "modified": p.get("modified")})
+            for k, v in raw.items():
+                slot["raw"].setdefault(k, v)
+            pid = p.get("id")
+            if pid not in slot["post_ids"]:
+                slot["post_ids"].append(pid)
+    return res
+
+
+def _raw_table_html(per, raw: dict[str, float], note: str) -> str:
+    rows = "".join(f"<tr><td>{html.escape(k)}</td><td>{v:,.2f}</td></tr>" for k, v in raw.items())
+    q = {1: "3/31", 2: "6/30", 3: "9/30", 4: "12/31"}[per[1]]
+    return (
+        f"<!-- {note} -->\n"
+        f"<table><tr><td>Балансын зүйл</td><td>{per[0]}.{['', 'I', 'II', 'III', 'IV'][per[1]]}</td></tr>"
+        f"{rows}</table>\n<!-- {q}/{per[0]} -->\n"
+    )
+
+
+def parse_html(text: str, period: tuple[int, int] | None = None) -> dict[str, float]:
+    per = table_periods(text)
+    if not per:
+        return {}
+    if period is not None:
+        return adapt_to_sheet(per[period]) if period in per else {}
+    return adapt_to_sheet(per[max(per)])
+
+
 # ── Pipeline-д зориулсан нэр дэвшигч ──────────────────────────────────────
-def candidates_for(min_period, reports_dir: Path, reports: list[dict] | None = None) -> tuple[tuple | None, list[dict], str]:
-    """Сүүлийн улирлын (≥ min_period) файлуудыг татаж задлаад pipeline-ийн
-    нэр дэвшигч хэлбэрээр буцаана: (period, candidates, heading)."""
-    reports = reports if reports is not None else list_reports()
-    dated = [r for r in reports if r["period"] and r["files"]]
-    if not dated:
+def fetch_all_posts() -> list[dict]:
+    posts = []
+    for c in CATEGORIES:
+        try:
+            posts += fetch_posts(c)
+        except Exception as e:  # noqa: BLE001
+            print(f"  ⚠ Капитрон ангилал {c}: {e}")
+    return posts
+
+
+def candidates_for(min_period, reports_dir: Path, reports: list[dict] | None = None,
+                   posts: list[dict] | None = None) -> tuple[tuple | None, list[dict], str]:
+    """Сүүлийн улирлын (≥ min_period) тайланг pipeline-ийн нэр дэвшигч болгоно.
+    HTML хүснэгт БОЛОН .pdf/.xlsx хавсралт ХОЁУЛАНГ нь шалгаж, илүү шинэ улиралтайг
+    (ижил улирал бол хоёуланг нь — pick_best аудитлагдсан/бүрэнийг сонгоно) буцаана."""
+    tp: dict[tuple[int, int], dict] = {}
+    if reports is None:
+        posts = posts if posts is not None else fetch_all_posts()
+        tp = {p: s for p, s in posts_table_periods(posts).items() if len(s["raw"]) >= 8}
+        # Хэрэв хүснэгт олдсон бол нэмэлт /media HTTP хүсэлтгүйгээр пост доторх хавсралтыг шалгана
+        reports = list_reports(posts, with_media=not bool(tp))
+
+    dated_files = [r for r in reports if r["period"] and r["files"]]
+    table_top = max(tp) if tp else None
+    file_top = max(r["period"] for r in dated_files) if dated_files else None
+
+    tops = [p for p in (table_top, file_top) if p is not None]
+    if not tops:
         return None, [], "тайлан олдсонгүй"
-    top = max(r["period"] for r in dated)
-    heading = " | ".join(r["title"] for r in dated if r["period"] == top)
+    top = max(tops)
+
+    head_parts = []
+    if table_top == top:
+        slot = tp[top]
+        head_parts.append(
+            f"{top[0]} оны {top[1]}-р улирал (нийтлэлийн хүснэгт, id {slot['post_ids']}, засварласан {slot['modified']})"
+        )
+    if file_top == top:
+        head_parts.extend(r["title"] for r in dated_files if r["period"] == top)
+    heading = " | ".join(head_parts)
+
     if top < min_period:
         return top, [], heading
-    cands = []
-    for r in dated:
-        if r["period"] != top:
-            continue
-        for url, fper in r["files"].items():
-            if fper and fper != top:
+
+    cands: list[dict] = []
+
+    # 1. Нийтлэлийн HTML хүснэгт (энэ top улиралтай тэнцүү бол)
+    if table_top == top:
+        slot = tp[top]
+        raw = adapt_to_sheet(slot["raw"])
+        sha = hashlib.sha256(json.dumps(sorted(slot["raw"].items()), ensure_ascii=False).encode()).hexdigest()
+        d = reports_dir / f"{top[0]}Q{top[1]}"
+        d.mkdir(parents=True, exist_ok=True)
+        path = d / f"{TICKER}_{sha[:10]}.html"
+        if not path.exists():
+            tmp = path.with_suffix(".html.tmp")
+            tmp.write_text(
+                _raw_table_html(top, slot["raw"], f"{SITE} posts {slot['post_ids']} {slot['modified']}"),
+                encoding="utf-8",
+            )
+            os.replace(tmp, path)
+        print(f"  · {path.name}: {len(raw)} шошго (нийтлэлийн хүснэгт)")
+        cands.append({
+            "url": f"{API}/posts/{slot['post_ids'][0]}",
+            "path": path,
+            "sha": sha,
+            "raw": raw,
+            "dates": {top},
+            "audited": False,
+        })
+
+    # 2. PDF / XLSX хавсралтууд (энэ top улиралтай тэнцүү бол)
+    if file_top == top:
+        seen_urls: set[str] = set()
+        for r in dated_files:
+            if r["period"] != top:
                 continue
-            try:
-                resp = http_get(url)
-            except Exception as e:  # noqa: BLE001
-                print(f"  ⚠ Капитрон файл татсангүй {url}: {e}")
-                continue
-            ext = Path(url.split("?")[0]).suffix.lower() or ".pdf"
-            sha = hashlib.sha256(resp.content).hexdigest()
-            d = reports_dir / f"{top[0]}Q{top[1]}"
-            d.mkdir(parents=True, exist_ok=True)
-            path = d / f"{TICKER}_{sha[:10]}{ext}"
-            if not path.exists():
-                path.write_bytes(resp.content)
-            try:
-                raw = parse_file(path)
-            except Exception as e:  # noqa: BLE001
-                print(f"  ⚠ Капитрон {path.name} задлагдсангүй: {e}")
-                continue
-            if len(raw) < 8:
-                print(f"  ⚠ Капитрон {path.name}: {len(raw)} шошго — скан PDF эсвэл тайлан биш файл байж болзошгүй")
-                continue
-            raw = adapt_to_sheet(raw)
-            print(f"  · {path.name}: {len(raw)} шошго ({'аудитлагдсан' if r['audited'] else 'улирлын'})")
-            # Аудитлагдсан хувилбарт бага зэрэг давуу эрх (ижил улиралд аль аль нь байвал)
-            cands.append({"url": url, "path": path, "sha": sha, "raw": raw,
-                          "dates": {top}, "audited": r["audited"]})
+            for url, fper in r["files"].items():
+                if url in seen_urls or (fper and fper != top):
+                    continue
+                seen_urls.add(url)
+                try:
+                    resp = http_get(url)
+                except Exception as e:  # noqa: BLE001
+                    print(f"  ⚠ Капитрон файл татсангүй {url}: {e}")
+                    continue
+                ext = Path(url.split("?")[0]).suffix.lower() or ".pdf"
+                sha = hashlib.sha256(resp.content).hexdigest()
+                d = reports_dir / f"{top[0]}Q{top[1]}"
+                d.mkdir(parents=True, exist_ok=True)
+                path = d / f"{TICKER}_{sha[:10]}{ext}"
+                if not path.exists():
+                    path.write_bytes(resp.content)
+                try:
+                    raw = parse_file(path)
+                except Exception as e:  # noqa: BLE001
+                    print(f"  ⚠ Капитрон {path.name} задлагдсангүй: {e}")
+                    continue
+                if len(raw) < 8:
+                    print(f"  ⚠ Капитрон {path.name}: {len(raw)} шошго — скан PDF эсвэл тайлан биш файл байж болзошгүй")
+                    continue
+                raw = adapt_to_sheet(raw)
+                actual_dates = _excel_file_dates(path) if ext in (".xls", ".xlsx") else set()
+                dates = actual_dates or {top}
+                print(f"  · {path.name}: {len(raw)} шошго ({'аудитлагдсан' if r['audited'] else 'улирлын'})")
+                cands.append({
+                    "url": url,
+                    "path": path,
+                    "sha": sha,
+                    "raw": raw,
+                    "dates": dates,
+                    "audited": r["audited"],
+                })
+
     return top, cands, heading
 
 
@@ -354,12 +647,18 @@ def main():
     if a.from_json:
         posts = json.loads(Path(a.from_json).read_text(encoding="utf-8"))
     if a.dump_json:
-        posts = []
-        for c in CATEGORIES:
-            posts += fetch_posts(c)
+        posts = fetch_all_posts()
         Path(a.dump_json).write_text(json.dumps(posts, ensure_ascii=False, indent=1), encoding="utf-8")
         print(f"✓ {len(posts)} нийтлэл -> {a.dump_json}")
-    reports = list_reports(posts, with_media=not a.from_json)
+    if posts is None:
+        posts = fetch_all_posts()
+    tp = posts_table_periods(posts)
+    print(f"Нийтлэлийн хүснэгтээс олдсон улирал: {len(tp)}")
+    for per in sorted(tp):
+        r = tp[per]["raw"]
+        tot = next((v for k, v in r.items() if re.search(r"нийт хөрөнг|хөрөнгийн дүн", k, re.I)), None)
+        print(f"  {per[0]}Q{per[1]}  {len(r):3} шошго  нийт хөрөнгө: {'—' if tot is None else f'{tot:,.2f}'}  (id {tp[per]['post_ids']})")
+    reports = list_reports(posts, with_media=False)
     if a.list or not a.latest:
         for r in reports:
             p = f"{r['period'][0]}Q{r['period'][1]}" if r["period"] else "????"
@@ -368,7 +667,7 @@ def main():
             for f, fp in r["files"].items():
                 print(f"        {f}" + ("" if fp in (None, r["period"]) else f"   ← файлын нэрээр {fp}"))
     if a.latest:
-        top, cands, heading = candidates_for((0, 0), Path(a.out), reports)
+        top, cands, heading = candidates_for((0, 0), Path(a.out), posts=posts)
         print(f"\nСүүлийн улирал: {top} — {heading}")
         for c in cands:
             j = c["path"].with_suffix(".labels.json")
