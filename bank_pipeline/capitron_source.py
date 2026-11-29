@@ -337,7 +337,7 @@ def adapt_to_sheet(raw: dict[str, float]) -> dict[str, float]:
 
 
 # ── Нийтлэлийн HTML хүснэгт (2026/11-д ажигласан үндсэн хэлбэр) ─────────────
-COLQ_RE = re.compile(r"(20\d\d)\s*[./\- ]?\s*(IV|III|II|I)(?![A-Za-z])", re.I)
+COLQ_RE = re.compile(r"(20\d\d)\s*[./\- ]?\s*(I\s*V|I\s*I\s*I|I\s*I|I)(?![A-Za-z])", re.I)
 COLQ2_RE = re.compile(r"(20\d\d)\s*[./\- ]?\s*Q\s*([1-4])\b|\bQ\s*([1-4])\s*[./\- ]?\s*(20\d\d)", re.I)
 STATEMENT_KEYS = (
     "балансын зүйл",
@@ -362,7 +362,9 @@ def _col_period(text: str):
         return None
     m = COLQ_RE.search(t)
     if m:
-        return int(m.group(1)), ROMAN[m.group(2).lower()]
+        rq = re.sub(r"\s+", "", m.group(2)).lower()
+        if rq in ROMAN:
+            return int(m.group(1)), ROMAN[rq]
     m = COLQ2_RE.search(t)
     if m:
         return (int(m.group(1)), int(m.group(2))) if m.group(1) else (int(m.group(4)), int(m.group(3)))
@@ -426,7 +428,22 @@ def table_periods(content_html: str, context: str = "") -> dict[tuple[int, int],
             # Хэрэв 1 л улирал олдсон бөгөөд мөр нь урт тайлбар текст байвал (жиш. хүснэгтийн гарчиг биш өгүүлбэр) алгасна
             if len(found_cols) == 1 and any(len(c) > 65 for c in r):
                 continue
-            col_map = found_cols
+            # Банкны сайт дээрх толгойн бичгийн алдааг засварлах:
+            # ж.нь Капитрон id=19099 орлогын хүснэгт ['2026.I', '2026.II', '2026.II'] (III-ийн оронд II давхцсан)
+            repaired = []
+            for idx_fc, (ci, per) in enumerate(found_cols):
+                if idx_fc >= 1 and per == repaired[-1][1]:
+                    nxt_p = (per[0], per[1] + 1) if per[1] < 4 else (per[0] + 1, 1)
+                    prev_ok = (idx_fc >= 2 and repaired[-1][1] == (
+                        (repaired[-2][1][0], repaired[-2][1][1] + 1) if repaired[-2][1][1] < 4 else (repaired[-2][1][0] + 1, 1)
+                    ))
+                    already_in_post = nxt_p in out
+                    not_later = all(p2 != nxt_p for _, p2 in found_cols[idx_fc + 1:])
+                    if (prev_ok or already_in_post) and not_later:
+                        print(f"  ℹ Капитрон хүснэгтийн толгойн бичгийн алдааг засав: давхцсан {per[0]}Q{per[1]} → {nxt_p[0]}Q{nxt_p[1]}")
+                        per = nxt_p
+                repaired.append((ci, per))
+            col_map = repaired
             hdr_row_idx = ri
             hdr_len = len(r)
             break

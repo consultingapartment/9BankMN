@@ -147,16 +147,20 @@ def discover_mse(company_id: int) -> dict | None:
                 if full not in links:
                     links.append(full)
     if not links:
+        # Тухайн top блокийн дотор ямар элементүүд (a/pdf/table/button) байгааг 1 мөрөөр оношилно
+        top_blk = next((b for b in soup.select(".finance-report-item") if any(h in b.get_text(" ", strip=True) for h in heads)), None)
+        if top_blk is not None:
+            a_hrefs = [a.get("href", "")[:60] for a in top_blk.find_all("a", href=True)][:3]
+            n_tbl = len(top_blk.find_all("table"))
+            log(f"  ℹ МХБ блок ({heads[0][:35]}): tables={n_tbl}, links={a_hrefs}")
         all_links = []
         for raw_l in re.findall(r"""(?:href|data-url|data-href|data-file)=["']([^"']*\.xlsx?(?:\?[^"']*)?)["']""", resp.text, re.I):
             full = raw_l if raw_l.startswith("http") else urljoin(bot.BASE_URL + "/", raw_l)
             if full not in all_links:
                 all_links.append(full)
-        # Эхний 5 хүртэлх өөр .xls/.xlsx холбоосыг авч, доторх бодит огноогоор нь шүүнэ
-        # (эхнийх нь өмнөх оны аудитын тайлан байх үед 2-р/3-р нь тухайн улирал байж болно)
         links = all_links[:5]
         if links:
-            log(f"  ⚠ Блок доторх .xls/.xlsx холбоос олдсонгүй — хуудасны эхний {len(links)} холбоосыг огноогоор шалгана")
+            log(f"  ⚠ Блок доторх .xls/.xlsx холбоос олдсонгүй — хуудасны эхний {len(links)} холбоосыг түр шалгана (зөрвөл архивлахгүй)")
         else:
             log("  ⚠ Хуудас дээр .xls/.xlsx холбоос олдсонгүй (зөвхөн HTML/PDF байж болзошгүй)")
     return {"period": top, "heading": " | ".join(heads), "links": links}
@@ -257,6 +261,9 @@ def pick_best(cands: list[dict], period) -> dict | None:
 
 
 def fetch_candidates(bank: str, info: dict, period, links, reports_dir: Path) -> list[dict]:
+    """Файлыг эхлээд түр файлд шалгаад, доторх бодит огноо нь period-тэй таарсан
+    (эсвэл огноогүй) үед л reports/<period>/ руу архивлана — хуучин оны файл хуримтлагдахгүй."""
+    import warnings
     out = []
     for url in links:
         try:
@@ -266,14 +273,25 @@ def fetch_candidates(bank: str, info: dict, period, links, reports_dir: Path) ->
             log(f"  ⚠ татаж чадсангүй {url}: {e}")
             continue
         ext = ".xlsx" if url.lower().split("?")[0].endswith(".xlsx") else ".xls"
+        sha = hashlib.sha256(r.content).hexdigest()
+        fname = f"{TICKER.get(bank, bank)}_{sha[:10]}{ext}"
+        with tempfile.TemporaryDirectory(prefix="mse_chk_") as td:
+            tmp_p = Path(td) / fname
+            tmp_p.write_bytes(r.content)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                dates = file_dates(tmp_p)
+                if dates and period not in dates:
+                    log(f"  · {fname}: огноо зөрсөн {sorted(dates)} ≠ {pkey(period)} — алгасав")
+                    continue
+                try:
+                    raw = parse_file(tmp_p)
+                except Exception as e:  # noqa: BLE001
+                    log(f"  ⚠ задалж чадсангүй {fname}: {e}")
+                    continue
         path, sha = archive_bytes(r.content, ext, period, bank, reports_dir)
-        try:
-            raw = parse_file(path)
-        except Exception as e:  # noqa: BLE001
-            log(f"  ⚠ задалж чадсангүй {path.name}: {e}")
-            continue
-        out.append({"url": url, "path": path, "sha": sha, "raw": raw, "dates": file_dates(path)})
-        log(f"  · {path.name}: {len(raw)} шошго, файлын огноо {sorted(out[-1]['dates'])}")
+        out.append({"url": url, "path": path, "sha": sha, "raw": raw, "dates": dates})
+        log(f"  · {path.name}: {len(raw)} шошго, файлын огноо {sorted(dates)}")
     return out
 
 

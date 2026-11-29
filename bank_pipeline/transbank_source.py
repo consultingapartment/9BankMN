@@ -286,22 +286,140 @@ def _fetch_wp_fallback_files() -> list[dict]:
     return found
 
 
+
+def _iter_post_dicts(props: dict) -> list[dict]:
+    """pageProps доторх posts / subData / detail жагсаалтаас нийтлэлийн объектуудыг цуглуулна."""
+    items: list[dict] = []
+    for key in ("posts", "subData", "detail", "data", "items"):
+        val = props.get(key)
+        if isinstance(val, list):
+            items.extend(x for x in val if isinstance(x, dict))
+        elif isinstance(val, dict):
+            for subk in ("data", "nodes", "edges", "items", "posts", "list"):
+                sv = val.get(subk)
+                if isinstance(sv, list):
+                    for x in sv:
+                        if isinstance(x, dict):
+                            items.append(x.get("node") if isinstance(x.get("node"), dict) else x)
+            if any(k in val for k in ("slug", "uri", "link", "url", "content", "acf")):
+                items.append(val)
+    return items
+
+
+def _follow_post_items(props: dict, build_id: str | None) -> list[dict]:
+    """pageProps.posts нь жагсаалтын мета мэдээлэл (slug/uri/link) агуулсан бол
+    эхний 4 нийтлэлийн дэлгэрэнгүй хуудас руу орж .pdf/.xlsx/.xls файлуудыг татна."""
+    found, seen = [], set()
+    posts = _iter_post_dicts(props)
+    if not posts:
+        return found
+
+    def merge(items: list[dict], title_ctx: str):
+        for it in items:
+            if it["url"] in seen:
+                continue
+            seen.add(it["url"])
+            if title_ctx:
+                it["ctx"] = [title_ctx] + list(it.get("ctx") or [])
+            found.append(it)
+
+    # 1. Эхлээд объект доторх HTML/текстэд файл эсвэл медиа холбоос байгаа эсэхийг шалгана
+    for p in posts:
+        title = str(p.get("title") or p.get("name") or "")
+        for k in ("content", "body", "description", "html", "excerpt"):
+            v = p.get(k)
+            if isinstance(v, dict):
+                v = v.get("rendered") or ""
+            if isinstance(v, str) and v:
+                merge(_extract_html_files(v, SITE), title)
+    if found:
+        return found
+
+    # 2. Дэлгэрэнгүй хуудасны URL-ууд руу орж шалгана (хамгийн сүүлийн 4 нийтлэл)
+    detail_urls: list[tuple[str, str]] = []
+    seen_u: set[str] = set()
+    for p in posts[:6]:
+        title = str(p.get("title") or p.get("name") or "")
+        slug = p.get("slug")
+        uri = p.get("uri") or p.get("link") or p.get("url") or p.get("href")
+        cand_urls = []
+        if isinstance(uri, str) and uri.strip():
+            u = uri.strip()
+            if not u.startswith("http"):
+                u = urljoin(SITE + "/", u.lstrip("/"))
+            cand_urls.append(u)
+        if isinstance(slug, str) and slug.strip():
+            s = slug.strip().strip("/")
+            if build_id:
+                cand_urls.append(f"{SITE}/_next/data/{build_id}/mn/{PATH}/{s}.json")
+                cand_urls.append(f"{SITE}/_next/data/{build_id}/mn/p/{s}.json")
+            cand_urls.append(f"{SITE}/mn/{PATH}/{s}")
+            cand_urls.append(f"{SITE}/mn/p/{s}")
+            cand_urls.append(f"{SITE}/wp/{s}/")
+        for u in cand_urls:
+            if u not in seen_u:
+                seen_u.add(u)
+                detail_urls.append((u, title))
+
+    fetched = 0
+    for u, title in detail_urls:
+        if fetched >= 8 or len(found) >= 6:
+            break
+        try:
+            r = http_get(u, timeout=25)
+            fetched += 1
+        except Exception:  # noqa: BLE001
+            continue
+        txt = r.text
+        if u.endswith(".json"):
+            try:
+                js = r.json()
+                merge(extract_files(js), title)
+            except ValueError:
+                pass
+        else:
+            m = NEXT_DATA_RE.search(txt)
+            if m:
+                try:
+                    nd = json.loads(m.group(1))
+                    merge(extract_files((nd.get("props") or {}).get("pageProps") or nd), title)
+                except ValueError:
+                    pass
+            merge(_extract_html_files(txt, SITE), title)
+    return found
+
+
+def _log_props_diagnostic(props: dict) -> None:
+    posts = _iter_post_dicts(props)
+    if posts:
+        p0 = posts[0]
+        sample = {k: (str(v)[:60] if not isinstance(v, (dict, list)) else type(v).__name__) for k, v in list(p0.items())[:10]}
+        print(f"  ℹ Транс банк posts ({len(posts)} ш), эхний бичлэг: {sample}")
+    else:
+        summary = {k: (f"list[{len(v)}]" if isinstance(v, list) else f"dict({list(v.keys())[:5]})" if isinstance(v, dict) else str(v)[:40])
+                   for k, v in list(props.items())[:8]}
+        print(f"  ℹ Транс банк pageProps бүтэц: {summary}")
+
+
 def list_reports(props: dict | None = None) -> list[dict]:
     """Улирлыг: файлын нэр > бүтэцлэгдсэн explicit (year/quarter) > ойрын эцэг объектын текст
     дарааллаар тодорхойлно. Next.js pageProps хоосон/файлгүй бол /wp/ WordPress нөөцийг шалгана."""
     live = props is None
     files: list[dict] = []
     if live:
+        bid = None
         try:
-            props, _ = fetch_page_props()
+            props, bid = fetch_page_props()
             files = extract_files(props)
         except Exception as e:  # noqa: BLE001
             print(f"  ⚠ Транс банк Next.js pageProps: {e} — WordPress нөөц шалгаж байна")
             props = {}
+        if not files and isinstance(props, dict):
+            files = _follow_post_items(props, bid)
         if not files:
             files = _fetch_wp_fallback_files()
             if not files and isinstance(props, dict):
-                print(f"  ℹ Транс банк pageProps түлхүүрүүд: {list(props.keys())[:10]}")
+                _log_props_diagnostic(props)
     else:
         files = extract_files(props)
 
