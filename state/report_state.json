@@ -1,0 +1,18 @@
+{
+ "Ариг банк": {
+  "2026Q3": {
+   "sha": "7e88b7874570efb0d5de50d5e8f2e75151a63ce8148a468892bb70362d6ba76c",
+   "url": "API (cat_id=18, id 198)",
+   "path": "reports/2026Q3/ARIG_7e88b78745.html",
+   "baseline": true
+  }
+ },
+ "Богд банк": {
+  "2026Q3": {
+   "sha": "b8b0540abd18bd840157d0083f736e748a6a67589f35b255b0942e979e94ed98",
+   "url": "https://www.bogdbank.com/report/getReportContent?year=2026&session=3&report_type=1",
+   "path": "reports/2026Q3/BOGD_b8b0540abd.html",
+   "baseline": true
+  }
+ }
+}
