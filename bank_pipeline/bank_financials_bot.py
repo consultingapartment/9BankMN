@@ -2,48 +2,60 @@
 """
 bank_financials_bot.py — 5 банкны (SBM/564, XAC/568, TDB/567, GLMT/562, KHAN/563)
 хамгийн сүүлийн улирлын тайланг open.mse.mn-ээс шалгаж, Excel-ээс шинэ бол
-татаж бичээд, бусад бүх хуудсыг (Дашборд, Харьцуулалт, CAMELS г.м.) дахин
-тооцоолуулдаг бот.
+татаж бичээд, бусад бүх хуудсыг (Дашборд, Харьцуулалт, CAMELS, Graham Number,
+Төрийн банк харьцаа/ногдол ашиг/динамик, чиг хандлагын хуудсууд) автоматаар
+шинэчилж LibreOffice-оор дахин тооцоолуулдаг үндсэн цөм модуль.
 
-Урсгал (яг таны хүссэнээр):
-    1. open.mse.mn/securities/{id}/tab/financials -> аль улирлын тайлан вэ?
-    2. Excel файл дахь тухайн банкны сүүлийн огноо хэзээнийх вэ?
-    3. Хэрэв API дээрх улирал Excel-ээс шинэ бол -> тэр улирлын БҮХ
-       мэдээллийг татаж, шинэ багана болгон бичнэ
-    4. LibreOffice-оор бүх томьёог дахин тооцоолуулна (Дашборд гэх мэт
-       бусад хуудсууд автоматаар шинэчлэгдэнэ)
-    5. Telegram-руу үр дүнгийн мэдэгдэл илгээнэ
-
-⚠️ Claude-ийн орчинд ажиллуулж БОЛОХГҮЙ — энд open.mse.mn рүү сүлжээгээр
-   хандах эрхгүй. Та өөрийн компьютер/серверт ажиллуулна уу.
+Мөн quarterly_pipeline.py болон бусад 4 банкны (Капитрон, Ариг, Богд, Транс)
+эх сурвалжууд энэ модулийн функцүүдийг (safe_get, write_new_quarter_full,
+repoint_snapshot_formulas, update_annualization, add_trend_columns,
+rebuild_ttm_formulas, recalc_workbook) нэгдсэн байдлаар ашиглана.
 
 Ажиллуулах:
     pip install requests beautifulsoup4 openpyxl pandas xlrd
     export TELEGRAM_BOT_TOKEN="..."      # (сонголт, өгөхгүй бол Telegram алгасна)
     export TELEGRAM_CHAT_ID="..."
-    python3 bank_financials_bot.py Есөн_банк_шинжилгээ2026-06-30.xlsx
-    python3 bank_financials_bot.py Есөн_банк_шинжилгээ2026-06-30.xlsx --check   # татахгүй, зөвхөн шалгана
+    python3 bank_financials_bot.py docs/Есөн_банк_шинжилгээ.xlsx
+    python3 bank_financials_bot.py docs/Есөн_банк_шинжилгээ.xlsx --check
 """
+from __future__ import annotations
+
+import copy
 import os
 import re
-import sys
+import shutil
 import subprocess
-from pathlib import Path
+import sys
+import tempfile
+from collections import Counter
 from datetime import datetime
+from pathlib import Path
 
-import requests
 import pandas as pd
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
+import requests
 from bs4 import BeautifulSoup
 from openpyxl import load_workbook
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 # "Зохистой харьцаа" sheet-ийг бот шинэчлэхгүй (гараар/өөр эх сурвалжаас). True болговол
 # update_ratio_sheet ажиллана.
 UPDATE_RATIO_SHEET = False
 
 BASE_URL = "https://open.mse.mn"
-HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; BankFinancialsBot/1.0)"}
+UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+HEADERS = {
+    "User-Agent": UA,
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9,mn;q=0.8",
+    "DNT": "1",
+    "sec-ch-ua": '"Chromium";v="131", "Not_A Brand";v="24", "Google Chrome";v="131"',
+    "sec-ch-ua-mobile": "?0",
+    "sec-ch-ua-platform": '"Windows"',
+}
 
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
@@ -56,6 +68,11 @@ BANKS = {
     "Хаан банк":   {"ticker": "KHAN", "id": 563},
 }
 
+ALL_BANKS = [
+    "Төрийн банк", "ХасБанк", "ХХБ", "Голомт", "Хаан банк",
+    "Капитрон", "Ариг банк", "Богд банк", "Транс банк",
+]
+
 # Банк тус бүрийн баланс/орлого хуудасны толгой мөр (Excel-ээс баталгаажуулсан)
 HEADER_ROW = {
     "Төрийн банк": {"bal": 4, "inc": 4},
@@ -63,82 +80,194 @@ HEADER_ROW = {
     "ХХБ":         {"bal": 5, "inc": 4},
     "Голомт":      {"bal": 4, "inc": 4},
     "Хаан банк":   {"bal": 4, "inc": 4},
+    "Капитрон":    {"bal": 4, "inc": 4},
+    "Ариг банк":   {"bal": 4, "inc": 4},
+    "Богд банк":   {"bal": 4, "inc": 4},
+    "Транс банк":  {"bal": 4, "inc": 4},
 }
+
+
+# ── 1. HTTP / open.mse.mn сешн токен ба найдвартай таталт ────────────────
+def get_session() -> requests.Session:
+    """open.mse.mn болон банкны сайтууд ачаалалтай үед timeout/5xx өгдөг тул
+    3 удаа автоматаар давтан оролддог Session."""
+    session = requests.Session()
+    retries = Retry(total=3, backoff_factor=1, status_forcelist=[500, 502, 503, 504])
+    session.mount("https://", HTTPAdapter(max_retries=retries))
+    session.mount("http://", HTTPAdapter(max_retries=retries))
+    session.headers.update(HEADERS)
+    return session
+
+
+_SESSION = get_session()
+_MSE_SESSION_TOKEN = ""
+_MSE_SEC_ID_RE = re.compile(r"/securities/(\d+)")
+
+
+def _is_mse_session_required(resp: requests.Response) -> bool:
+    if getattr(resp, "status_code", None) != 403:
+        return False
+    try:
+        body = resp.json()
+        return isinstance(body, dict) and body.get("status") == "SESSION_REQUIRED"
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _session_request(method: str, url: str, headers: dict, timeout: int, **kwargs):
+    """Ердийн (SSL баталгаажуулалттай) хүсэлт; зөвхөн SSLError гарвал verify=False нөөц."""
+    fn = getattr(_SESSION, method)
+    try:
+        return fn(url, headers=headers, timeout=timeout, **kwargs)
+    except requests.exceptions.SSLError:
+        print(f"  ⚠ SSL гэрчилгээний гинж дутуу — баталгаажуулалтгүйгээр дахин оролдож байна: {url}")
+        import urllib3
+        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+        kw = dict(kwargs)
+        kw["verify"] = False
+        return fn(url, headers=headers, timeout=timeout, **kw)
+
+
+def init_mse_session_token(company_id: int = 564, force: bool = False) -> str:
+    """open.mse.mn-ийн X-Session-Token + mseSessionToken cookie авах (fetch_prices.py-ийн
+    баталгаажсан протокол)."""
+    global _MSE_SESSION_TOKEN
+    if _MSE_SESSION_TOKEN and not force:
+        return _MSE_SESSION_TOKEN
+
+    page_url = f"{BASE_URL}/securities/{company_id}"
+    r_page = _session_request(
+        "get",
+        page_url,
+        headers={
+            **HEADERS,
+            "Sec-Fetch-Dest": "document",
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Site": "none",
+            "Sec-Fetch-User": "?1",
+            "Upgrade-Insecure-Requests": "1",
+        },
+        timeout=30,
+    )
+    r_page.raise_for_status()
+
+    r_tok = _session_request(
+        "post",
+        f"{BASE_URL}/api/auth/session-token",
+        headers={
+            **HEADERS,
+            "Accept": "*/*",
+            "Origin": BASE_URL,
+            "Referer": page_url,
+            "Sec-Fetch-Dest": "empty",
+            "Sec-Fetch-Mode": "cors",
+            "Sec-Fetch-Site": "same-origin",
+        },
+        timeout=30,
+    )
+    r_tok.raise_for_status()
+
+    token = ""
+    try:
+        payload = r_tok.json()
+        if isinstance(payload, dict) and payload.get("success") is True and payload.get("token"):
+            token = str(payload["token"])
+    except Exception:  # noqa: BLE001
+        pass
+
+    if not token:
+        token = _SESSION.cookies.get("mseSessionToken", "")
+    if token and "mseSessionToken" not in _SESSION.cookies:
+        _SESSION.cookies.set("mseSessionToken", token, domain="open.mse.mn", path="/")
+
+    _MSE_SESSION_TOKEN = token
+    return token
+
+
+def safe_get(url: str, **kwargs):
+    """Найдвартай HTTP GET:
+    1) Хэрэглэгчийн headers + анхдагч HEADERS-ийг зөв нэгтгэнэ.
+    2) open.mse.mn/securities/{id}/tab/... хандалтад X-Session-Token автоматаар авч дамжуулна;
+       403 SESSION_REQUIRED буцаавал токеноо шинэчлээд 1 удаа дахин оролдоно.
+    3) Зөвхөн SSLError гарвал verify=False-ээр дахин оролдоно (timeout-ийг хадгална)."""
+    timeout = kwargs.pop("timeout", 30)
+    extra_headers = kwargs.pop("headers", None) or {}
+    req_headers = {**HEADERS, **extra_headers}
+
+    is_mse = url.startswith(BASE_URL)
+    m_id = _MSE_SEC_ID_RE.search(url) if is_mse else None
+    comp_id = int(m_id.group(1)) if m_id else 564
+
+    if is_mse and "/tab/" in url:
+        try:
+            tok = init_mse_session_token(comp_id)
+        except Exception as e:  # noqa: BLE001
+            print(f"  ⚠ open.mse.mn сешн токен авч чадсангүй: {e}")
+            tok = ""
+        req_headers.setdefault("Referer", f"{BASE_URL}/securities/{comp_id}")
+        req_headers.setdefault("X-Requested-With", "XMLHttpRequest")
+        if tok:
+            req_headers.setdefault("X-Session-Token", tok)
+
+    resp = _session_request("get", url, headers=req_headers, timeout=timeout, **kwargs)
+
+    if is_mse and _is_mse_session_required(resp):
+        tok = init_mse_session_token(comp_id, force=True)
+        if tok:
+            req_headers["X-Session-Token"] = tok
+            req_headers.setdefault("Referer", f"{BASE_URL}/securities/{comp_id}")
+            resp = _session_request("get", url, headers=req_headers, timeout=timeout, **kwargs)
+
+    return resp
+
+
+XLS_LINK_RE = re.compile(r"\.xlsx?(?:$|\?)", re.I)
 
 
 def fetch_quarter_info(company_id: int) -> dict | None:
     """
-    /tab/financials хуудаснаас ЗӨВХӨН (year, quarter) мэдээллийг л авна.
-
-    ⚠️ ЭНЭ ХУУДСАНААС ӨГӨГДӨЛ (тоо) АВАХГҮЙ — зөвхөн аль улирлын тайлан
-    хамгийн сүүлд гарсныг мэдэхэд ашиглана. Учир нь энд байгаа
-    .finance-report-item блок ердөө ~14-25 хураангуй тоотой (маркетингийн
-    хураангуй түвшин) бөгөөд Master Excel-ийн 35-40 мөртэй дэлгэрэнгүй
-    баланс/орлогыг ер нь гүйцээх боломжгүй. Бодит дэлгэрэнгүй өгөгдлийг
-    ЗӨВХӨН fetch_full_report() (хавсаргасан албан ёсны .xls/.xlsx файл)-ээс
-    л авна.
+    /tab/financials хуудаснаас хамгийн сүүлийн (year, quarter) болон тухайн
+    блокийн .xls/.xlsx холбоосуудыг авна.
+    ⚠️ Эндээс тоон үзүүлэлт авахгүй — зөвхөн улирал ба албан ёсны файлын холбоос.
     """
     url = f"{BASE_URL}/securities/{company_id}/tab/financials"
     resp = safe_get(url)
     resp.raise_for_status()
     soup = BeautifulSoup(resp.text, "html.parser")
 
-    block = soup.select_one(".finance-report-item")
-    if block is None:
+    blocks = []
+    for blk in soup.select(".finance-report-item"):
+        h = blk.find("h5")
+        heading_text = h.get_text(" ", strip=True) if h else blk.get_text(" ", strip=True)[:120]
+        m = re.search(r"(\d{4})\s*Он\s*(\d)\s*Улирал", heading_text, re.I)
+        if not m:
+            continue
+        links = [
+            (a["href"] if a["href"].startswith("http") else BASE_URL + a["href"])
+            for a in blk.find_all("a", href=True)
+            if XLS_LINK_RE.search(a["href"])
+        ]
+        blocks.append(((int(m.group(1)), int(m.group(2))), heading_text, links))
+
+    if not blocks:
         return None
-
-    heading = block.find("h5")
-    heading_text = heading.get_text(strip=True) if heading else ""
-    m = re.search(r"(\d{4})\s*Он\s*(\d)\s*Улирал", heading_text)
-    if not m:
-        return None
-    year, quarter = int(m.group(1)), int(m.group(2))
-    return {"year": year, "quarter": quarter, "heading": heading_text}
-
-
-def get_session() -> requests.Session:
-    """open.mse.mn сервер ачаалалтай үед timeout/5xx өгдөг тул 3 удаа
-    автоматаар давтан оролддог Session (Gemini-ийн санаа) — бүх татах
-    дуудлага үүгээр дамжина."""
-    session = requests.Session()
-    retries = Retry(total=3, backoff_factor=1, status_forcelist=[500, 502, 503, 504])
-    session.mount("https://", HTTPAdapter(max_retries=retries))
-    session.mount("http://", HTTPAdapter(max_retries=retries))
-    return session
-
-
-_SESSION = get_session()
-
-
-def safe_get(url: str, **kwargs):
-    """Эхлээд ердийн (баталгаажуулалттай) татна; зөвхөн ЯГ SSL-ийн гинжний
-    алдаа гарвал л (Mn-stock репозиторийн README-д тэмдэглэсэн зарим
-    МХБ-тэй холбоотой сайт кэбийн дутуу гинжтэй байдаг тул) verify=False-
-    ээр дахин оролдоно — Gemini-ийн өгсөн кодонд байсан зохистой санаа,
-    гэхдээ ямар ч үед бус ЗӨВХӨН шаардлагатай үед л ашиглана. Мөн Retry
-    session ашигладаг тул timeout/5xx үед автоматаар 3 удаа давтана."""
-    try:
-        return _SESSION.get(url, headers=HEADERS, timeout=kwargs.pop("timeout", 30), **kwargs)
-    except requests.exceptions.SSLError:
-        print(f"  ⚠ SSL гэрчилгээний гинж дутуу — баталгаажуулалтгүйгээр дахин оролдож байна: {url}")
-        import urllib3
-        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-        return _SESSION.get(url, headers=HEADERS, timeout=30, verify=False, **kwargs)
+    top = max(b[0] for b in blocks)
+    heads, links = [], []
+    for per, htxt, ls in blocks:
+        if per == top:
+            heads.append(htxt)
+            for l in ls:
+                if l not in links:
+                    links.append(l)
+    return {"year": top[0], "quarter": top[1], "heading": " | ".join(heads), "links": links}
 
 
 def aggregate_npl_categories(raw_labels: dict[str, float]) -> None:
     """
-    Эх тайлан 5 зэрэглэлтэй зээлийн ангилал ашигладаг (Хэвийн, Хугацаа
-    хэтэрсэн, Хэвийн бус, Эргэлзээтэй, Муу), харин манай workbook 3
-    түвшинд (Хэвийн, Анхаарал хандуулах, Чанаргүй) бүлэглэдэг. Монголбанкны
-    стандарт ангиллын дагуу:
+    Монголбанкны стандарт ангиллын дагуу:
         Анхаарал хандуулах зээл = Хугацаа хэтэрсэн зээл
         Чанаргүй зээл = Хэвийн бус + Эргэлзээтэй + Муу зээл
-    Бодит тайлангаас шалгаж, Төрийн банкны жинхэнэ утгатай 100% таарсныг
-    баталгаажуулсан (Хугацаа хэтэрсэн=68,940.0≈Анхаарал хандуулах;
-    Хэвийн бус+Эргэлзээтэй+Муу=199,337.4≈Чанаргүй зээл).
-    Raw_labels-д аль хэдийн байгаа шошгыг ДАРЖ БИЧИХГҮЙ, зөвхөн байхгүй
-    үед л нэмнэ.
+    Аль хэдийн байгаа шошгыг дарахгүй, зөвхөн байхгүй үед л нэмнэ.
     """
     if "Хугацаа хэтэрсэн зээл" in raw_labels and "Анхаарал хандуулах зээл" not in raw_labels:
         raw_labels["Анхаарал хандуулах зээл"] = raw_labels["Хугацаа хэтэрсэн зээл"]
@@ -150,41 +279,43 @@ def aggregate_npl_categories(raw_labels: dict[str, float]) -> None:
 
 def fetch_full_report(company_id: int) -> dict | None:
     """
-    ✅ ҮНДСЭН ба ЦОРЫН ГАНЦ эх сурвалж — банкны хавсаргасан АЛБАН ЁСНЫ
-    .xls/.xlsx тайлан файлыг татаж, бүх (шошго -> утга) хосыг задална.
-
-    open.mse.mn/tab/financials-ийн HTML хуудаснаас ОГТ ӨГӨГДӨЛ АВАХГҮЙ —
-    зөвхөн энэ функцээр олдсон хавсралт файлыг л ашиглана, учир нь HTML
-    хуудасны хураангуй (~14-25 талбар) нь Master Excel-ийн 35-40 мөртэй
-    дэлгэрэнгүй баланс/орлогыг ер нь гүйцээх боломжгүй. 5 банк дээр бодит
-    сүлжээгээр туршиж, БҮГДЭД нь (136-173 талбартайгаар) амжилттай
-    ажилласныг баталгаажуулсан.
+    Банкны хавсаргасан АЛБАН ЁСНЫ .xls/.xlsx тайлан файлыг татаж, бүх
+    (шошго -> утга) хосыг задална. Түр файлыг try...finally-аар заавал цэвэрлэнэ.
     """
-    url = f"{BASE_URL}/securities/{company_id}/tab/financials"
-    resp = safe_get(url)
-    resp.raise_for_status()
+    qinfo = fetch_quarter_info(company_id)
+    links = (qinfo or {}).get("links") or []
+    if not links:
+        url = f"{BASE_URL}/securities/{company_id}/tab/financials"
+        resp = safe_get(url)
+        resp.raise_for_status()
+        matches = re.findall(r'href=["\']([^"\']*\.xlsx?(?:\?[^"\']*)?)["\']', resp.text, re.IGNORECASE)
+        if not matches:
+            return None
+        links = [m if m.startswith("http") else BASE_URL + m for m in matches[:1]]
 
-    matches = re.findall(r'href=["\']([^"\']*\.xls[x]?)["\']', resp.text, re.IGNORECASE)
-    if not matches:
-        return None  # хавсралт файл олдсонгүй — бодит алдаа, бичих зүйлгүй
-
-    link = matches[0]
-    if not link.startswith("http"):
-        link = BASE_URL + link
+    link = links[0]
     print(f"  ℹ Албан ёсны тайлан файл: {link}")
 
-    file_resp = safe_get(link, timeout=30)
-    import tempfile
-    suffix = ".xlsx" if link.lower().endswith(".xlsx") else ".xls"
-    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix, prefix=f"mse_{company_id}_") as tf:
-        tf.write(file_resp.content)
-        tmp_path = tf.name
-    xls = pd.ExcelFile(tmp_path)
-    raw_labels: dict[str, float] = {}
-    for sheet in xls.sheet_names:
-        df = pd.read_excel(xls, sheet_name=sheet, header=None)
-        extract_sheet_labels(df, raw_labels)
-    os.remove(tmp_path)
+    file_resp = safe_get(link, timeout=60)
+    file_resp.raise_for_status()
+    clean_link = link.lower().split("?")[0]
+    suffix = ".xlsx" if clean_link.endswith(".xlsx") else ".xls"
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix, prefix=f"mse_{company_id}_") as tf:
+            tf.write(file_resp.content)
+            tmp_path = tf.name
+        raw_labels: dict[str, float] = {}
+        with pd.ExcelFile(tmp_path) as xls:
+            for sheet in xls.sheet_names:
+                df = pd.read_excel(xls, sheet_name=sheet, header=None)
+                extract_sheet_labels(df, raw_labels)
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
     aggregate_npl_categories(raw_labels)
     return {"raw_labels": raw_labels, "source": link}
 
@@ -194,9 +325,7 @@ CYRILLIC_RE = re.compile(r"[А-Яа-яЁёӨөҮү]")
 
 def parse_numeric_cell(v):
     """Тоо (int/float) эсвэл нүдэнд бичигдсэн тоон текстийг (таслалтай,
-    хаалтанд сөрөг, зураас/em-dash хоосон гэх мэт) бодит float болгоно.
-    Бодит файлуудаас (golomt_bank_2026-2.xlsx) '222,676', '(33,740)', '-'
-    хэлбэрүүд олдсоныг харгалзсан."""
+    хаалтанд сөрөг, зураас/em-dash хоосон гэх мэт) бодит float болгоно."""
     if isinstance(v, bool):
         return None
     if isinstance(v, (int, float)):
@@ -206,7 +335,7 @@ def parse_numeric_cell(v):
         if s in ("", "-", "—", "***", "N/A"):
             return None
         neg = s.startswith("(") and s.endswith(")")
-        s2 = s.strip("()").replace(",", "").replace(" ", "").replace("%", "")
+        s2 = s.strip("()").replace(",", "").replace(" ", "").replace("\u202f", "").replace("\xa0", "").replace("%", "")
         try:
             val = float(s2)
         except ValueError:
@@ -216,31 +345,8 @@ def parse_numeric_cell(v):
 
 
 def extract_sheet_labels(df, raw_labels: dict[str, float]) -> None:
-    """
-    Нэг sheet-ийн (DataFrame) БҮХ мөрөөс (шошго -> утга) хосыг олж,
-    raw_labels-д НЭМНЭ (in-place).
-
-    ⚠️ ЕРӨНХИЙ, БҮТЭЦЭЭС ХАРААТ БУС АЛГОРИТМ — 2026 оны 9-р сард 6 ӨӨР
-    бодит файл (issuers.mse.mn-ийн 4-sheet СБД/ОДТ формат, мөн 4 банкны
-    өөрсдийн сайтаас татсан 5 ондоо загвар: statebank/khan_bank/
-    golomt_bank Sheet1, XacBank-ийн BS/IS/Prudential ratios) шалгаж үзэхэд
-    ХАТУУ баганы индекс, тэр байтугай ТОДОРХОЙ толгой үг ("Үзүүлэлт",
-    "Балансын зүйл" гэх мэт) ч файл бүрд өөр байсан тул ямар ч тогтмол
-    дүрэм НАЙДВАРТАЙ ажиллахгүй нь тогтоогдсон.
-
-    Үүний оронд бүх мөрд ЕРӨНХИЙ дүрэм хэрэглэнэ:
-      1. Мөрийн ЗҮҮН талаас эхлээд анхны бодит (кирилл үсэгтэй, 3-аас
-         урт) текстийг ШОШГО гэж үзнэ (энэ нь дугаарлалт '1.1'-ийг
-         автоматаар алгасна — дугаарт кирилл үсэг байдаггүй; мөн англи
-         орчуулга баганыг ч алгасна — латин үсэг кирилл биш).
-      2. Тэр баганаас БАРУУН тийш хамгийн сүүлийн (rightmost) ямар нэгэн
-         байдлаар тоо болгож болох нүдийг УТГА гэж үзнэ — энэ нь бүх
-         ажигласан файлд яг "хамгийн сүүлийн үеийн (Эцсийн үлдэгдэл)"
-         баганатай тохирдог (файл бүр өөр баганын тоотой ч, СҮҮЛИЙН
-         багана нь тогтмол хамгийн сүүлийн үеийн утга байдаг).
-    Хэсгийн гарчиг мөр (утгагүй, жиш. "ХӨРӨНГӨ") мөр бүрт УТГА олдохгүй
-    тул байгалиараа алгасагдана нэмэлт шалгуургүйгээр.
-    """
+    """Нэг sheet-ийн (DataFrame) бүх мөрөөс (шошго -> баруун талын утга) хосыг
+    олж raw_labels-д нэмнэ (эхний давталтыг хадгална)."""
     n_rows, n_cols = df.shape
     seen_norm = {normalize_row_label(k) for k in raw_labels}
     for r in range(n_rows):
@@ -266,25 +372,8 @@ def extract_sheet_labels(df, raw_labels: dict[str, float]) -> None:
         if value is None:
             continue
 
-        # ЧУХАЛ: тайлангийн ЭХНИЙ давталтыг хадгална, ДАРААХИЙГ нь
-        # үл тоомсорлоно. Учир нь ижил шошго (жиш. "Зээлийн эрсдэлийн
-        # сан") ихэвчлэн үндсэн тайланд НЭГ удаа, дараа нь тэмдэглэл/
-        # задаргаа хэсэгт (рollforward schedule) ДАХИН гарч ирдэг бөгөөд
-        # тэнд ихэвчлэн өөр утгатай байдаг. (Нэмэлт хамгаалалт:
-        # write_new_quarter_full-ийн plausibility_score функц ижил мөр
-        # рүү хэд хэдэн шошго тохирвол ч хамгийн итгэл үзүүлэхээрхийг
-        # нь сонгодог.)
-        # Хэсгийн гарчиг мөр (жиш. "ӨӨРИЙН ХӨРӨНГӨ") нь санамсаргүй 0 утгатай
-        # байж, "НИЙТ ӨӨРИЙН ХӨРӨНГӨ" мөрийг substring-ээр буруу эзэлдэг
-        # байсныг ХасБанкны Q3 файл дээр олсон — эх сурвалжаас шууд хасна.
         norm_label = normalize_row_label(label)
-        if norm_label in SECTION_HEADER_LABELS:
-            continue
-        # Ижил НОРМЧИЛСОН нэртэй мөр (жиш. "Тайлант үеийн цэвэр ашиг, алдагдал
-        # (10+11)" ба дагавар/томьёогүй хувилбар) өөр sheet-д (мөнгөн гүйлгээ,
-        # тэмдэглэл) дахин гарвал ЭХНИЙ (үндсэн тайлангийн) мөрийг л авна —
-        # эс бөгөөс тусдаа түлхүүр болж ХХБ-д 71,237 vs 200,550 андуурал гарна.
-        if norm_label in seen_norm:
+        if norm_label in SECTION_HEADER_LABELS or norm_label in seen_norm:
             continue
         seen_norm.add(norm_label)
         if label not in raw_labels:
@@ -310,20 +399,14 @@ _GOLOMT_ITEM_RE = re.compile(
 
 
 def golomt_site_dates(text: str) -> list[str]:
-    """Голомт банкны IR хуудсанд байгаа бүх улирлын огноо (YYYY/MM/DD), хамгийн сүүлийнх нь хамгийн их."""
+    """Голомт банкны IR хуудсанд байгаа бүх улирлын огноо (YYYY/MM/DD)."""
     t = re.sub(r"\s+", " ", text)
     return sorted(set(re.findall(rf"{_GOLOMT_HDR} (\d{{4}}/\d{{2}}/\d{{2}})", t)))
 
 
 def parse_golomt_site_text(text: str, date_label: str) -> dict[str, float]:
-    """
-    golomtbank.com/investor-relations/season-report хуудасны текстээс тухайн
-    огнооны (YYYY/MM/DD) баланс + орлого + зохистой харьцааг (шошго -> утга) болгоно.
-    Утга сая ₮ (хуудас сая төгрөгөөр), сөрөг нь хаалттай "(34,980)". Харьцаа %-ээр
-    (15.72) — update_ratio_sheet 0.1572 болгож хөрвүүлнэ. Банкны ӨӨРИЙН
-    (master-ийн Голомт sheet-ийг бүтээсэн) загвар тул "Хэвийн зээл" нь
-    хугацаа хэтэрсэнийг агуулсан — нэмэлт нэгтгэл хэрэггүй.
-    """
+    """golomtbank.com/investor-relations/season-report хуудасны текстээс тухайн
+    огнооны (YYYY/MM/DD) баланс + орлого + зохистой харьцааг (шошго -> утга) болгоно."""
     t = re.sub(r"\s+", " ", text)
     start = t.find(f"{_GOLOMT_HDR} {date_label}")
     if start < 0:
@@ -350,10 +433,9 @@ def parse_golomt_site_text(text: str, date_label: str) -> dict[str, float]:
 
 def fetch_golomt_site(date_label: str | None = None) -> tuple[str, dict[str, float]] | None:
     """Голомтын IR хуудаснаас (date_label эсвэл хамгийн сүүлийн) улирлын өгөгдлийг татна."""
-    from bs4 import BeautifulSoup as _BS
     resp = safe_get(GOLOMT_SITE_URL)
     resp.raise_for_status()
-    text = _BS(resp.text, "html.parser").get_text(" ", strip=True)
+    text = BeautifulSoup(resp.text, "html.parser").get_text(" ", strip=True)
     dates = golomt_site_dates(text)
     if not dates:
         return None
@@ -371,69 +453,44 @@ def quarter_end_date(year: int, quarter: int) -> str:
 
 # ── 2. Excel файл дахь сүүлийн огноог олох ──────────────────────────────
 def get_excel_last_date(ws, header_row: int) -> tuple[str, int]:
-    """(сүүлийн огнооны текст, тэр баганы индекс) буцаана."""
-    max_col = ws.max_column
-    last_val = ws.cell(header_row, max_col).value
-    return (str(last_val).strip() if last_val else ""), max_col
+    """(сүүлийн хоосон биш огнооны текст, тэр баганы индекс) буцаана.
+    Төгсгөлд нь санамсаргүй хоосон загвартай багана үлдсэн байсан ч алгасна."""
+    for c in range(ws.max_column, 1, -1):
+        val = ws.cell(header_row, c).value
+        if val is not None and str(val).strip() != "":
+            return str(val).strip(), c
+    return "", ws.max_column
 
 
 def infer_scale_factor(new_val: float, prev_val: float | None, tolerance_mult: float = 1.0) -> float | None:
-    """
-    Шинэ утгыг өмнөх улирлын ЯГ ТУХАЙН мөрийн утгатай харьцуулж, хэдэн
-    1000-аар хуваавал хэвийн өсөлт/бууралтын хязгаарт (0.1x–8x, эсвэл
-    tolerance_mult-аар өргөтгөсөн хязгаарт) орохыг олж, ТУХАЙН нэгжийн
-    зөрүүг өөрөө тодорхойлно.
-
-    tolerance_mult: ХасБанкны орлого (H1 хуримтлал vs Q1 дан дүн) шиг
-    "хэвийн харьцуулалт биш" (өмнөх утга нь ижил конвенцоор биш) мөрд
-    хязгаарыг өргөтгөхөд ашиглана (2.5-3x орчим, ойролцоогоор х2 өсөлт
-    хүлээгдэж буйг тооцно).
-
-    Хэрэв ЯМАР Ч 1/1000/1e6 масштаб тохирохгүй бол (жиш. огт өөр, буруу
-    мөртэй андуурч тохируулсан тохиолдолд гардаг шиг) None буцаана —
-    ингэснээр дуудаж буй тал энэ тохирлыг ЗАЙЛСХИЙЖ болно. Bogd_bank_2026-2
-    загвар дээр батлагдсанаар эх сурвалж МЯНГАН ₮-өөр ирдэг болох нь
-    харагдсан ч, өөр хуудсанд өөр нэгж байж болзошгүй тул ТОГТМОЛ бус,
-    workbook-ийн өөрийнх нь өмнөх утгатай харьцуулж баталгаажуулна.
-    """
+    """Шинэ утгыг өмнөх улирлын яг тухайн мөрийн утгатай харьцуулж нэгжийн
+    (1 / 1,000 / 1,000,000) зөрүүг автоматаар тодорхойлно."""
     if prev_val is None or prev_val == 0 or new_val is None or new_val == 0:
         return 1.0
     ratio = abs(new_val) / abs(prev_val)
     for divisor in (1.0, 1_000.0, 1_000_000.0):
         if 0.1 <= (ratio / divisor) <= 8.0 * tolerance_mult:
             return divisor
-    return None  # ямар ч масштаб тохирохгүй — магадгүй буруу мөр, бичихгүй байх нь дээр
+    return None
 
 
 def copy_cell_style(src_cell, target_cell):
-    """Өмнөх баганын фонт/хүрээ/дэвсгэр/тооны формат/зэрэгцүүлэлтийг хуулна
-    (Gemini-ийн санааг авав — шинэ багана хоосон, форматгүй ирэхээс сэргийлнэ)."""
-    import copy as _copy
+    """Өмнөх баганын фонт/хүрээ/дэвсгэр/тооны формат/зэрэгцүүлэлтийг хуулна."""
     if src_cell.has_style:
-        target_cell.font = _copy.copy(src_cell.font)
-        target_cell.border = _copy.copy(src_cell.border)
-        target_cell.fill = _copy.copy(src_cell.fill)
+        target_cell.font = copy.copy(src_cell.font)
+        target_cell.border = copy.copy(src_cell.border)
+        target_cell.fill = copy.copy(src_cell.fill)
         target_cell.number_format = src_cell.number_format
-        target_cell.alignment = _copy.copy(src_cell.alignment)
+        target_cell.alignment = copy.copy(src_cell.alignment)
 
 
-# ── 3. Excel рүү шинэ баганыг бичих (БҮРЭН хувилбар — бүх боломжит мөр) ─
+# ── 3. Excel рүү шинэ баганыг бичих (БҮРЭН хувилбар) ─────────────────────
 def normalize_row_label(s: str) -> str:
-    """Excel-ийн мөрийн шошго болон API-ийн шошгыг харьцуулахын өмнө
-    норчигжуулна: тоолол ('1.4.2 '), доод зураас, олон зайг арилгана.
-
-    ⚠️ Бодит тайлан файл (564_finance_report_xls) шууд шалгаж баталгаажуулсан
-    2 нарийн орлуулга нэмсэн:
-      - "СБ" (Санхүүгийн байгууллага)-ийн товчлол — манай sheet "СБ" гэж
-        товчилдог, эх тайлан "санхүүгийн байгууллага" гэж бүтнээр бичдэг.
-      - Томьёоны дагавар "(1-2)", "(5+6-7)", "(8-9)" гэх мэт — эх тайлангийн
-        мөрийн нэрэнд байдаг боловч манай sheet-д байхгүй тул хасна
-        (эс бөгөөс сүүлийн үг рүү наалдаж, үгийн тааруулалтыг эвддэг байсан).
-    """
-    s = re.sub(r"^[\d.\s]+", "", str(s))          # тэргүүний дугаарлалт ('1.4.2') хас
-    s = re.sub(r"\s*\([\d+\-*/\s]+\)\s*$", "", s)  # төгсгөлийн '(1-2)', '(8-9)' томьёо хас
+    """Excel-ийн мөрийн шошго болон API-ийн шошгыг харьцуулахын өмнө норчигжуулна."""
+    s = re.sub(r"^[\d.\s]+", "", str(s))
+    s = re.sub(r"\s*\([\d+\-*/\s]+\)\s*$", "", s)
     s = re.sub(r"\s+", " ", s).strip().lower()
-    s = s.replace(",", "").replace(";", "")  # таслал/цэг таслал арилгах — "банк," vs "банк" ялгаанаас сэргийлнэ
+    s = s.replace(",", "").replace(";", "")
     s = re.sub(r"\s+", " ", s).strip()
     s = s.replace("өгөөж /roa/", "roa").replace("өгөөж /roe/", "roe")
     s = s.replace("сб-д", "санхүүгийн байгууллагад").replace("сб-аас", "санхүүгийн байгууллагаас")
@@ -443,11 +500,6 @@ def normalize_row_label(s: str) -> str:
     s = s.replace("хо-ын", "хөрөнгө оруулалтын")
     s = s.replace("тайлант хугацааны нийт дэлгэрэнгүй орлогын дүн", "тайлант үеийн нийт орлого")
     s = s.replace("тайлант үеийн нийт дэлгэрэнгүй орлого", "тайлант үеийн нийт орлого")
-    # Хэрэглэгчийн гараар баталгаажуулсан тодорхой синоним: манай sheet-ийн
-    # "Хуримтлуулсан хүүгийн авлага" (зээлийн бүлэгт байрладаг) нь эх
-    # тайлангийн 4 ижил төстэй ("...д хуримтлуулж тооцсон хүүгийн авлага")
-    # мөрөөс яг ЗЭЭЛТЭЙ холбоотойг нь заана (мөнгөн хөрөнгө/банкинд
-    # байршуулсан/үнэт цаасных биш).
     s = s.replace("зээлд хуримтлуулж тооцсон хүүгийн авлага", "хуримтлуулсан хүүгийн авлага")
     s = s.replace("орлогын татварын зардал", "орлогын татвар (нийт)")
     s = s.replace("өөрийн хөрөнгийн дүн", "нийт өөрийн хөрөнгө")
@@ -455,10 +507,6 @@ def normalize_row_label(s: str) -> str:
     return s
 
 
-# Хэсгийн ГАРЧИГ мөрүүд (өгөгдлийн бодит мөр биш, тоо байх ёсгүй) — эдгээрийг
-# scan_sheet_labels-аас ЗААВАЛ хасна. Бодит тестээр батлагдсан: хасаагүй үед
-# "ӨР ТӨЛБӨР" гэх мэт гарчиг мөрөнд буруу тааруулалтаар их наядын хиймэл
-# тоо бичигдэж байсан (Төрийн банк/ХасБанк/ХХБ-д яг ийм алдаа гарсан).
 SECTION_HEADER_LABELS = {
     "хөрөнгө", "өр төлбөр", "өөрийн хөрөнгө", "орлого, зардал",
     "тэнцлийн гадуурх данс", "үзүүлэлт",
@@ -466,9 +514,7 @@ SECTION_HEADER_LABELS = {
 
 
 def scan_sheet_labels(ws, header_row: int) -> dict[str, int]:
-    """Тухайн хуудсанд байгаа БҮХ (норчигжсон шошго -> мөр дугаар) толгойг
-    буцаана — ГЭХДЭЭ хэсгийн ГАРЧИГ мөрүүдийг (жиш. 'ӨР ТӨЛБӨР') хасна,
-    учир нь тэдгээр нь өгөгдлийн мөр биш, зөвхөн бүлэглэлийн шошго."""
+    """Тухайн хуудсанд байгаа бүх (норчигжсон шошго -> мөр дугаар)-ыг буцаана."""
     labels = {}
     for r in range(header_row + 1, ws.max_row + 1):
         v = ws.cell(r, 1).value
@@ -485,27 +531,11 @@ NON_CURRENCY_HINTS = ("roa", "roe", "eps", "p/e", "зохистой харьца
 
 
 def _is_non_currency_label(norm: str) -> bool:
-    """НАРИЙВЧЛАЛТАЙ (бүтэн үгээр) шалгана — "хувь" гэх мэт ТУС ГАНЦААРАА
-    хэт өргөн (жиш. "Хувь нийлүүлсэн хөрөнгө" мөнгөн дүнтэй санамсаргүй
-    давхцдаг байсан алдааг олж заcaв) шошгыг оруулахгүй."""
     return any(h in norm for h in NON_CURRENCY_HINTS)
 
 
 def adapt_aggregates(raw_labels: dict, sheet_labels: dict) -> dict:
-    """
-    Эх тайлангийн мөрүүдийг ЭНЭ sheet-ийн бүтцэд тааруулан нэгтгэнэ (хуулбар
-    буцаана). Банк бүрийн sheet өөр задралтай тул нэг ерөнхий нэгтгэл буруу:
-
-    1) "Бусад өр төлбөр": эх тайланд дэд дүн байхгүй, 3 бүрдүүлэгчтэй
-       (Дериватив + Бусад санхүүгийн + Бусад санхүүгийн бус). Sheet-д
-       "Дериватив санхүүгийн өр төлбөр" ТУСДАА мөр байвал (ХХБ) деривативыг
-       оруулахгүй — эс бөгөөс 61,548 сая ₮-өөр давхар тоологдож, өр
-       төлбөрийн бүрдүүлэгчдийн нийлбэр нийтээс зөрдөг байсныг Q2
-       regression-оор олсон. Байхгүй бол (Төрийн банк, ХасБанк) 3-ыг нийлүүлнэ.
-    2) Голомт шиг товчилсон sheet (Хугацаа хэтэрсэн/Анхаарал хандуулах мөргүй,
-       ганц "Чанаргүй зээл (NPL)"): master түүхэндээ Хэвийн зээл = Хэвийн +
-       Хугацаа хэтэрсэн (8,633,005 = 8,482,996 + 150,009) гэж хадгалсан.
-    """
+    """Эх тайлангийн мөрүүдийг тухайн sheet-ийн бүтцэд тааруулан нэгтгэнэ."""
     out = dict(raw_labels)
     parts = ["Бусад санхүүгийн өр төлбөр", "Бусад санхүүгийн бус өр төлбөр"]
     deriv = "Дериватив санхүүгийн өр төлбөр"
@@ -524,29 +554,24 @@ def adapt_aggregates(raw_labels: dict, sheet_labels: dict) -> dict:
 
 
 def write_new_quarter_full(ws, header_row: int, new_col: int, date_label: str,
-                            raw_labels: dict[str, float | None],
-                            cumulative_flow: bool = False) -> tuple[list[str], list[str]]:
-    """API-аас ирсэн БҮХ (шошго->утга)-г Excel-ийн БОДИТ мөрийн шошготой
-    тааруулж аль болох олон мөрийг бичнэ. Хоосон орхисон (тохирол олдоогүй)
-    мөрүүдийг тусад нь буцааж, "дутуу хагас" болгохгүй байхын тулд
-    Telegram мэдэгдэлд тодорхой жагсаана. Өмнөх баганын формат/масштабыг
-    (стиль болон нэгжийн зөрүү) хоёуланг нь баримталж бичнэ.
-
-    НЭГДСЭН нэр дэвшигч цуглуулалт (2026 оны 9-р сард бодит 5 банкны
-    файл дээр илэрсэн "уралдааны нөхцөл" (race condition) алдааг засав):
-    Өмнөх хувилбар мөр бүрийг ЭХЭЛЖ ОЧСОН api_label-д шууд олгодог байсан
-    тул, эх сурвалжинд ХОЛБООТОЙ боловч БУРУУ (жиш. "...байршуулсан
-    хөрөнгө" гэдгийн оронд "...байршуулсан МӨНГӨ (3 хүртэлх сарын
-    хугацаатай)" гэсэн тэмдэглэлийн мөр) шошго ЗӨВ шошгоос ӨМНӨ dict-д
-    орж ирвэл, зөв шошгыг "түрүүлж эзэлдэг" алдаа гарч байсныг Голомт/
-    Хаан банкны бодит файл дээр олов. Одоо БҮХ (мөр, нэр дэвшигч) хосыг
-    ЭХЛЭЭД цуглуулж, дараа нь мөр бүрт хамгийн сайн нэр дэвшигчийг
-    (яг тохирол > substring > fuzzy, дараа нь хамгийн ойрхон/итгэлтэйг)
-    сонгоно — ЭХНИЙ ирсэн эсэхээс үл хамааран.
-    """
+                           raw_labels: dict[str, float | None],
+                           cumulative_flow: bool = False) -> tuple[list[str], list[str]]:
+    """Эх сурвалжаас ирсэн бүх (шошго -> утга)-г Excel-ийн мөрүүдэд тааруулж бичнэ.
+    Баганын өргөн болон 'Үзүүлэлт' дэд огнооны толгойг (ӨР ТӨЛБӨР, ӨӨРИЙН ХӨРӨНГӨ)
+    хамт бөглөнө."""
     prev_col = new_col - 1
     header_cell = ws.cell(header_row, new_col, value=date_label)
     copy_cell_style(ws.cell(header_row, prev_col), header_cell)
+
+    prev_let, new_let = col_letter(prev_col), col_letter(new_col)
+    if prev_let in ws.column_dimensions and ws.column_dimensions[prev_let].width:
+        ws.column_dimensions[new_let].width = ws.column_dimensions[prev_let].width
+
+    # Дэд огнооны толгой мөрүүдийг ("Үзүүлэлт") хамт бөглөх
+    for r in range(header_row + 1, ws.max_row + 1):
+        if str(ws.cell(r, 1).value or "").strip() == "Үзүүлэлт":
+            sub_cell = ws.cell(r, new_col, value=date_label)
+            copy_cell_style(ws.cell(r, prev_col), sub_cell)
 
     sheet_labels = scan_sheet_labels(ws, header_row)
     raw_labels = adapt_aggregates(raw_labels, sheet_labels)
@@ -554,8 +579,6 @@ def write_new_quarter_full(ws, header_row: int, new_col: int, date_label: str,
                 if raw_labels[api_label] is not None}
 
     def plausibility(row: int, api_label: str) -> tuple:
-        """Тухайн мөрийн эх сурвалжийн утгыг өмнөх баганатай харьцуулж,
-        хэр 'итгэл үзүүлэхээр' байгааг оноогоор үнэлнэ (том нь дээр)."""
         val = raw_labels[api_label]
         norm = norm_api[api_label]
         if _is_non_currency_label(norm):
@@ -565,35 +588,27 @@ def write_new_quarter_full(ws, header_row: int, new_col: int, date_label: str,
         if val == 0:
             return (0, 0.0)
         if prev_val in (None, 0):
-            # Өмнөх утга хоосон — харьцуулах суурь байхгүй. "Өмнөх=0-тэй хамгийн
-            # ойр" гэж үзвэл хамгийн БАГА тоотой (ихэвчлэн буруу, жиш. тэмдэглэлийн)
-            # мөр түрүүлдэг байсан (Хаан банк: 6,544 vs зөв 2,423,790). Иймд
-            # төвийг сахи — шошгоны ойролцоо байдал (-илүү үг), дараа нь эх
-            # тайланд эхэлж гарсан мөр шийднэ.
             return (2, 0.0)
         if (val > 0) != (prev_val > 0):
-            return (0, 0.0)  # тэмдэг зөрчилдөж байна — итгэхгүй
+            return (0, 0.0)
         factor = infer_scale_factor(val, prev_val, tolerance_mult=3.0 if cumulative_flow else 1.0)
         if factor is None:
             return (0, 0.0)
         return (2, -abs(val / factor - (prev_val or 0)))
 
-    # ── БҮХ нэр дэвшигчийг (мөр -> [(api_label, tier, extra_words), ...]) цуглуулах ──
-    # tier: 2=яг тохирол, 1=substring, 0=fuzzy (үгийн багц давхцал >=0.85)
     candidates_by_row: dict[int, list[tuple[str, int, int]]] = {}
-
     for api_label, norm in norm_api.items():
         row = sheet_labels.get(norm)
         if row is not None:
             candidates_by_row.setdefault(row, []).append((api_label, 2, len(norm.split())))
-            continue  # яг тохирол олдвол цаашид substring/fuzzy хайх шаардлагагүй
+            continue
 
         for sheet_norm, r in sheet_labels.items():
             if norm and (norm in sheet_norm or sheet_norm in norm) and len(norm) > 4:
                 candidates_by_row.setdefault(r, []).append((api_label, 1, len(norm.split())))
 
         api_words = set(norm.split())
-        if len(api_words) >= 2:  # ганц үгтэй шошгоор fuzzy хайхгүй (хэт эрсдэлтэй)
+        if len(api_words) >= 2:
             for sheet_norm, r in sheet_labels.items():
                 sheet_words = set(sheet_norm.split())
                 if len(sheet_words) < 2:
@@ -601,31 +616,14 @@ def write_new_quarter_full(ws, header_row: int, new_col: int, date_label: str,
                 overlap_words = api_words & sheet_words
                 if len(overlap_words) < 2:
                     continue
-                overlap = len(overlap_words) / len(sheet_words)
-                if overlap >= 0.85:
+                if len(overlap_words) / len(sheet_words) >= 0.85:
                     candidates_by_row.setdefault(r, []).append((api_label, 0, len(norm.split())))
 
-    # ── Мөр бүрт хамгийн сайн нэр дэвшигчийг сонгох: tier өндөр байх нь
-    # хамгийн чухал, дараа нь ТААРАЛТЫН ЧАНАР (plausibility), эцэст нь
-    # ХАМГИЙН ОЙРХОН (бага илүүдэл үгтэй) шошгыг илүүд үзнэ — учир нь
-    # ижил төстэй боловч илүү УРТ (жиш. тэмдэглэлийн дэд ангилал) шошго
-    # санамсаргүй түрүүлж болзошгүйг бодит файл дээр олсон.
     row_for_label: dict[str, int] = {}
     for row, cands in candidates_by_row.items():
-        # Эрэмбэ: tier > утгын найдвартай байдлын АНГИЛАЛ (0/1/2) > шошгоны
-        # ойролцоо байдал (бага илүү үг) > утгын ойролцоо байдал. Өмнө нь утгын
-        # ойролцоо байдал шошгоноос түрүүлж, "...байршуулсан мөнгө (3 хүртэлх
-        # сарын хугацаатай)" (тэмдэглэл) нь зөв "...байршуулсан хөрөнгө"-өөс
-        # өмнөх улирлын утгад ойр гэсэн шалтгаанаар сонгогддог байсан (Хаан банк).
         best = max(cands, key=lambda c: (c[1], plausibility(row, c[0])[0], -c[2], plausibility(row, c[0])[1]))
         row_for_label[best[0]] = row
 
-    # Файлын НИЙТ нэгж (₮ / мянган ₮ / сая ₮): өмнөх утгатай мөрүүдээс олсон
-    # масштабуудын давамгайлах (mode) утга. Өмнөх улирал хоосон (None/0) мөрд
-    # (жиш. Хаан банкны "Хэвийн бус зээл") мөрийн өөрийн масштабыг тодорхойлох
-    # боломжгүй тул энэ файлын нийт нэгжийг хэрэглэнэ — эс бөгөөс ₮-өөр ирсэн
-    # 119,759,191,173 нь сая болгож хөрвүүлэгдэлгүй бичигдэж байсан.
-    from collections import Counter
     _factors = []
     for _lbl, _row in row_for_label.items():
         if _is_non_currency_label(norm_api[_lbl]):
@@ -651,13 +649,9 @@ def write_new_quarter_full(ws, header_row: int, new_col: int, date_label: str,
                 written.append(api_label)
                 continue
             if prev_val is not None and prev_val != 0 and val != 0 and (val > 0) != (prev_val > 0):
-                continue  # тэмдэг зөрчилдөж байна — буруу мөр рүү тааруулсан байх магадлалтай
+                continue
             factor = infer_scale_factor(val, prev_val, tolerance_mult=3.0 if cumulative_flow else 1.0)
             if factor is None:
-                # Масштаб ЯМАР Ч байдлаар тохирохгүй байна — өмнөх утгатай
-                # харьцуулахад хэт хэвийн бус тул буруу мөр рүү тааруулсан
-                # байх магадлал өндөр. Худал тоо бичихээс илүү хоосон
-                # орхих нь дээр (Telegram-аар "тохирол олдоогүй" гэж гарна).
                 continue
             final_val = val / factor
         target_cell = ws.cell(row, new_col, value=final_val)
@@ -670,12 +664,10 @@ def write_new_quarter_full(ws, header_row: int, new_col: int, date_label: str,
     return written, still_empty_labels
 
 
-# ── 4. LibreOffice-оор бүх томьёог дахин тооцоолуулах (бие даасан) ─────
+# ── 4. LibreOffice-оор бүх томьёог дахин тооцоолуулах ───────────────────
 def find_soffice_binary() -> str | None:
-    """Linux (soffice), macOS (LibreOffice.app), Windows (Program Files)
-    аль ч дээр LibreOffice-ийг автоматаар олно (Gemini-ийн санаа)."""
-    import shutil
-    binary = shutil.which("soffice") or shutil.which("soffice.exe")
+    """Linux, macOS, Windows аль ч дээр LibreOffice-ийг автоматаар олно."""
+    binary = shutil.which("soffice") or shutil.which("soffice.exe") or shutil.which("libreoffice")
     if binary:
         return binary
     candidates = [
@@ -700,16 +692,9 @@ _RECALC_MACRO = """<?xml version="1.0" encoding="UTF-8"?>
 </script:module>"""
 
 
-def recalc_workbook(path: str, timeout: int = 120):
-    """
-    LibreOffice headless-ийг нэг удаагийн макро script-ээр дуудаж бүх
-    томьёог дахин тооцоолуулна (Дашборд, Харьцуулалт, CAMELS зэрэг энэ
-    баланс/орлого хуудсуудаас шууд томьёогоор утга татдаг бусад бүх
-    хуудас автоматаар шинэчлэгдэнэ). Ганц файл дотор бүрэн бие даасан —
-    гадны скрипт (тухайлбал Claude-ийн орчны recalc.py) шаардахгүй.
-    """
-    import tempfile
-
+def recalc_workbook(path: str, timeout: int = 120) -> bool:
+    """LibreOffice headless-ээр бүх томьёог дахин тооцоолуулж хадгална.
+    Амжилттай бол True, олдсонгүй/алдаа гарвал False буцаана."""
     soffice_path = find_soffice_binary()
     if soffice_path is None:
         print("  ⚠ 'soffice' (LibreOffice) олдсонгүй.")
@@ -717,25 +702,20 @@ def recalc_workbook(path: str, timeout: int = 120):
         print("    macOS: brew install --cask libreoffice")
         print("    Windows: https://www.libreoffice.org/download/ -ээс суулгана уу")
         print("    Эсвэл файлыг гараар нээгээд Ctrl+Shift+F9 дараад хадгална уу.")
-        return
+        return False
 
     abs_path = str(Path(path).resolve())
     with tempfile.TemporaryDirectory(prefix="lo_profile_") as profile_dir:
         profile_url = Path(profile_dir).as_uri()
-
-        # 1. Профайл үүсгэх (эхний богино --terminate_after_init дуудлага)
         subprocess.run(
             [soffice_path, "--headless", "--terminate_after_init",
              f"-env:UserInstallation={profile_url}"],
             capture_output=True, timeout=30,
         )
-
-        # 2. Макро суулгах
         macro_dir = Path(profile_dir) / "user" / "basic" / "Standard"
         macro_dir.mkdir(parents=True, exist_ok=True)
         (macro_dir / "Module1.xba").write_text(_RECALC_MACRO, encoding="utf-8")
 
-        # 3. Макро ажиллуулж, дахин тооцоолж, хадгалах
         cmd = [
             soffice_path, "--headless", "--norestore",
             f"-env:UserInstallation={profile_url}",
@@ -746,38 +726,31 @@ def recalc_workbook(path: str, timeout: int = 120):
             result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         except subprocess.TimeoutExpired:
             print(f"  ⚠ {timeout}с дотор дуусаагүй — дахин ажиллуулж үзнэ үү")
-            return
+            return False
 
         if result.returncode != 0:
             print(f"  ⚠ LibreOffice алдаатай гарлаа: {(result.stderr or '')[:300]}")
-        else:
-            print("  ✓ Бүх томьёо дахин тооцоологдож, файл хадгалагдлаа")
+            return False
+        print("  ✓ Бүх томьёо дахин тооцоологдож, файл хадгалагдлаа")
+        return True
 
 
 # ── 4b. Доод урсгалын (downstream) хуудсуудыг шинэчлэх ─────────────────
-# "Snapshot" хуудас: банк тус бүрт ГАНЦ л "сүүлийн үеийн" багана заасан
-# томьёотой — зүгээр л хуучин баганы үсгийг шинэ баганы үсгээр солино.
+# Анхаар: "Өмчлөл ба гүйцэтгэл" нь түүхэн тогтмол судалгаа (2025/03–2026/06) тул
+# SNAPSHOT_SHEETS-д ОРУУЛАХГҮЙ (эс бөгөөс сүүлийн багана гулсаж эвдэрнэ).
 SNAPSHOT_SHEETS = [
     "Дашборд", "Харьцуулалт (9 банк)", "Активын чанар", "CAMELS дүгнэлт",
-    "Graham Number", "Гүйцэх — ногдол ашиг", "Өмчлөл ба гүйцэтгэл",
+    "Graham Number", "Гүйцэх — ногдол ашиг",
 ]
 
-# "Trend" хуудас: он-цагийн дараалалтай, улирал бүр ӨӨР багана — иймд
-# хуучин баганыг дарж бичихгүй, ХАЖУУД нь шинэ багана НЭМНЭ. Блок бүрийн
-# эхний мөр (энэ бол 5 MSE-д бүртгэлтэй банкны эхлэх мөр — Ариг/Богд/
-# Транс зэрэг бусад 4 банк арай доор байрладаг тул энэ бот тэдэнд хамаарахгүй)
 TREND_BLOCKS = {
     "9 банк зэрэгцүүлэлт": [(6, "bal", 22), (17, "bal", 8), (28, "bal", 27), (39, "bal", 40)],
     "Ашгийн зэрэгцүүлэлт":  [(6, "inc", 13), (18, "inc", 5), (29, "inc", 7)],
     "9 банк ашиг":          [(6, "inc", 13)],
-    "Хүүгийн маржин":       [(6, "inc", 7), (18, "inc", None)],  # 18-р мөр 2 эшлэлтэй харьцаа
+    "Хүүгийн маржин":       [(6, "inc", 7), (18, "inc", None)],
 }
 BANK_TREND_OFFSET = {"Төрийн банк": 0, "ХасБанк": 1, "ХХБ": 2, "Голомт": 3, "Хаан банк": 4}
 
-# "Зохистой харьцаа" хуудас — БУСАД trend хуудсаас ялгаатай нь: томьёо
-# ХУУЛБАРЛАХГҮЙ, харин Монголбанкны норматив харьцааг ШУУД УТГААР бичдэг
-# (банкны улирлын тайлангийн "ЗОХИСТОЙ ХАРЬЦААНЫ ШАЛГУУР ҮЗҮҮЛЭЛТИЙН
-# БИЕЛЭЛТ" хэсэгтэй яг ижил 5 харьцаа). Блок гарчгийг шошготой уялдуулна.
 RATIO_SHEET = "Зохистой харьцаа"
 RATIO_BLOCKS = [
     (5, "нэгдүгээр зэрэглэлийн өөрийн хөрөнгө болон эрсдэлээр жигнэсэн активын зохистой харьцаа"),
@@ -789,15 +762,13 @@ RATIO_BLOCKS = [
 
 
 def normalize_ratio_label(s: str) -> str:
-    s = re.sub(r"\[.*?\]", "", str(s))  # "[Байвал зохих: > 9%]" гэсэн хаалтыг хас
+    s = re.sub(r"\[.*?\]", "", str(s))
     return re.sub(r"\s+", " ", s).strip().lower()
 
 
 def update_ratio_sheet(wb, bank: str, date_label: str, raw_labels: dict[str, float | None]) -> int:
     """Зохистой харьцааны 5 блокт тухайн банкны мөрөнд шинэ (эсвэл байгаа)
-    багана дээр утга бичнэ. API-аас ирсэн утга % хэлбэртэй (жиш. 16.0)
-    бол 0-1 хоорондох бутархай (0.16) рүү хөрвүүлнэ; аль хэдийн бутархай
-    (жиш. 0.16) бол хэвээр үлдээнэ."""
+    багана дээр утга бичнэ."""
     if RATIO_SHEET not in wb.sheetnames:
         return 0
     offset = BANK_TREND_OFFSET.get(bank)
@@ -806,8 +777,6 @@ def update_ratio_sheet(wb, bank: str, date_label: str, raw_labels: dict[str, flo
     ws = wb[RATIO_SHEET]
     trend_label = trend_date_label(date_label)
 
-    # Зорилтот баганыг НЭГ УДАА тодорхойл (аль ч блокийн толгой мөрөөс
-    # хайж болно — таарвал БҮХ 5 блок ЯГ ТЭР НЭГ баганад бичигдэнэ)
     target_col = None
     for c in range(2, ws.max_column + 1):
         if any(str(ws.cell(hr, c).value).strip() == trend_label for hr, _ in RATIO_BLOCKS):
@@ -827,9 +796,6 @@ def update_ratio_sheet(wb, bank: str, date_label: str, raw_labels: dict[str, flo
                     val = v
                     break
         if val is None:
-            # Бичлэгийн жижиг зөрүүтэй (жиш. "позиц" vs "позици", "болон
-            # эрсдэлээр" vs "эрсдлээр") тохиолдолд үгийн багц давхцлаар
-            # олно — бодит XacBank файл дээр яг ийм ялгаа олдсон.
             block_words = set(block_label_norm.split())
             best_v, best_score = None, (0.0, 0)
             for k, v in norm_raw.items():
@@ -837,21 +803,15 @@ def update_ratio_sheet(wb, bank: str, date_label: str, raw_labels: dict[str, flo
                 if not k_words:
                     continue
                 overlap = len(block_words & k_words) / len(block_words)
-                # Ижил overlap-тай бол ИЛҮҮ ҮГГҮЙ (богино) шошгыг илүүд үзнэ: Хаан
-                # банкны "Өөрийн хөрөнгө, эрсдэлээр жигнэсэн активын харьцаа" (CAR 18.9%)
-                # нь "Нэгдүгээр зэрэглэлийн … харьцаа" (Tier1 18.1%)-тай ижил overlap
-                # өгч, Tier1-ийн утга CAR-д бичигдэж байсныг Q3 дээр олсон.
                 score = (overlap, -len(k_words))
                 if overlap >= 0.6 and score > best_score:
                     best_v, best_score = v, score
             val = best_v
-        # Толгойг ЗААВАЛ бич (утга олдоогүй ч бусад 4 блоктой зэрэгцэхийн тулд)
         ws.cell(header_row, target_col, value=trend_label)
         if val is None:
-            continue  # энэ харьцаа эх сурвалжид алга — хоосон орхино, дараа нь мэдэгдэнэ
+            continue
 
-        decimal_val = val / 100.0 if abs(val) > 1.5 else val  # "16.0" (%) -> 0.16
-
+        decimal_val = val / 100.0 if abs(val) > 1.5 else val
         r = header_row + 1 + offset
         cell = ws.cell(r, target_col, value=decimal_val)
         copy_cell_style(ws.cell(r, target_col - 1), cell)
@@ -860,13 +820,7 @@ def update_ratio_sheet(wb, bank: str, date_label: str, raw_labels: dict[str, flo
 
 
 def fix_khasbank_cumulative_to_standalone(ws, header_row: int, new_col: int, date_label: str = "") -> int:
-    """
-    ХасБанкны орлого энэ workbook-д УЛИРЛЫН ДАН ДҮНгээр хадгалагддаг, харин
-    МХБ-ийн тайлан оны эхнээс ХУРИМТЛАЛААР (Q2=H1, Q3=9 сар, Q4=жил) ирдэг.
-    Иймд дан дүн = шинэ хуримтлал − ТУХАЙН ОНЫ өмнөх БҮХ улирлын дан дүнгийн
-    нийлбэр (Q1: юу ч хасахгүй; Q2: Q1; Q3: Q1+Q2; Q4: Q1+Q2+Q3).
-    Өмнөх хувилбар зөвхөн өмнөх баганыг хасдаг байсан нь Q3/Q4-д буруу.
-    """
+    """ХасБанкны орлогын хуримтлалаас тухайн улирлын дан дүнг гаргана."""
     year = str(date_label)[:4]
     prior_cols = []
     for c in range(2, new_col):
@@ -874,7 +828,7 @@ def fix_khasbank_cumulative_to_standalone(ws, header_row: int, new_col: int, dat
         if year and h.startswith(year):
             prior_cols.append(c)
     if not prior_cols:
-        return 0  # Q1 — хуримтлал нь дан дүнтэй тэнцүү
+        return 0
     fixed = 0
     for r in range(header_row + 1, ws.max_row + 1):
         new_val = ws.cell(r, new_col).value
@@ -894,13 +848,9 @@ _ANN_RE = re.compile(r"\*\s*(?:\(4/3\)|[124])(?![\d.])")
 
 
 def update_annualization(wb, bank: str, quarter: int) -> int:
-    """
-    ROE/ROA нь тайлант үеийн (хуримтлал) ашгийг жил болгон хөрвүүлдэг: H1 ×2
-    гэх мэт. Томьёонд "*2" шууд бичигдсэн тул Q3 (9 сар) орсон ч ×2 хэвээр
-    үлдэж ROE-г хэт өсгөдөг (Төрийн банк 27.4% vs зөв 18.2%) гэдгийг бодит
-    Q3 файл дээр олсон. Банкны томьёонд (нэр заасан эсвэл баганаар) өнөөгийн
-    улирлын коэффициентийг (Q1×4, Q2×2, Q3×4/3, Q4×1) тавина.
-    """
+    """Бүх 9 банкны (МХБ 5 + бусад 4) ROE/ROA жилчлэлийн коэффициентийг
+    (Q1×4, Q2×2, Q3×4/3, Q4×1) бүх хуудсанд — түүний дотор 'Харьцуулалт (9 банк)'
+    хуудасны B–J (2..10) багануудад — автоматаар шинэчилнэ."""
     factor = ANNUAL_FACTOR[quarter]
     changed = 0
     for sheet in ANNUALIZE_SHEETS:
@@ -912,11 +862,11 @@ def update_annualization(wb, bank: str, quarter: int) -> int:
                 v = cell.value
                 if not (isinstance(v, str) and v.startswith("=") and _ANN_RE.search(v)):
                     continue
-                names = [b for b in BANK_TREND_OFFSET if f"'{b} " in v]
+                names = [b for b in ALL_BANKS if f"'{b} " in v]
                 if names:
                     owner = names[0]
-                elif sheet == "Харьцуулалт (9 банк)" and 2 <= cell.column <= 6:
-                    owner = list(BANK_TREND_OFFSET)[cell.column - 2]
+                elif sheet == "Харьцуулалт (9 банк)" and 2 <= cell.column <= 1 + len(ALL_BANKS):
+                    owner = ALL_BANKS[cell.column - 2]
                 else:
                     continue
                 if owner != bank:
@@ -928,23 +878,21 @@ def update_annualization(wb, bank: str, quarter: int) -> int:
     return changed
 
 
-YTD_SHEETS = ["Дашборд", "Харьцуулалт (9 банк)", "CAMELS дүгнэлт", "Graham Number", "Гүйцэх — ногдол ашиг"]
+# Анхаар: "Graham Number" нь 4 улирлын TTM ашиг тул YTD_SHEETS-ээс хассан
+# (rebuild_ttm_formulas тусад нь шинэчилнэ).
+YTD_SHEETS = ["Дашборд", "Харьцуулалт (9 банк)", "CAMELS дүгнэлт", "Гүйцэх — ногдол ашиг"]
 _KHAS_YTD_RE = re.compile(r"'ХасБанк орлого'![A-Z]+13(?:\+'ХасБанк орлого'![A-Z]+13)*")
 
 
 def rebuild_khasbank_ytd(wb, date_label: str) -> int:
-    """
-    ХасБанкны орлого УЛИРЛЫН ДАН ДҮНгээр хадгалагддаг тул жилийн (YTD) ашиг нь
-    оны Q1+Q2+... нийлбэр: "('ХасБанк орлого'!K13+'ХасБанк орлого'!L13)".
-    Ерөнхий repoint нь зөвхөн сүүлийн баганы үсгийг солидог тул Q3-д Q1+Q3
-    (Q2 алгасагдсан), эсвэл Q2+Q2 болж ХасБанкны ROE/ашиг буруу гардаг байсныг
-    олсон. Одоо тухайн оны БҮХ улирлын багануудаар (Q1..Qn) дахин барина.
-    """
+    """ХасБанкны YTD (оны Q1..Qn дан ашгийн нийлбэр) томьёог дахин барина."""
+    if "ХасБанк орлого" not in wb.sheetnames:
+        return 0
     ws_inc = wb["ХасБанк орлого"]
     hdr = HEADER_ROW["ХасБанк"]["inc"]
-    year = str(date_label)[:4]
-    new_col = ws_inc.max_column
-    letters = [col_letter(c) for c in range(2, new_col + 1)
+    year = str(date_label).replace("*", "").strip()[:4]
+    _, last_col = get_excel_last_date(ws_inc, hdr)
+    letters = [col_letter(c) for c in range(2, last_col + 1)
                if str(ws_inc.cell(hdr, c).value or "").strip().startswith(year)]
     if not letters:
         return 0
@@ -964,11 +912,210 @@ def rebuild_khasbank_ytd(wb, date_label: str) -> int:
     return changed
 
 
+def _parse_period_tuple(date_label: str) -> tuple[int, int] | None:
+    d = str(date_label or "").replace("*", "").strip()
+    m = re.match(r"^(20\d\d)/(\d{2})/(\d{2})$", d)
+    if not m:
+        return None
+    y, mth = int(m.group(1)), int(m.group(2))
+    if mth not in (3, 6, 9, 12):
+        return None
+    return y, mth // 3
+
+
+def _build_ttm_profit_formula(wb, bank: str, date_label: str) -> str | None:
+    """Тухайн банкны сүүлийн 4 улирлын (TTM) цэвэр ашгийн Excel томьёог
+    улирлаас (Q1–Q4) хамааруулан зөв үүсгэнэ:
+      • ХасБанк (дан дүн): сүүлийн 4 улирлын нийлбэр (Q-3 + Q-2 + Q-1 + Q)
+      • Хуримтлалын банкууд:
+          - Q4 (FY): ='<банк> орлого'!<cur><row>
+          - Q1–Q3:   ='<банк> орлого'!<cur><row>+'<банк> орлого'!<prevFY><row>-'<банк> орлого'!<prevSameQ><row>
+    """
+    inc_sh = f"{bank} орлого"
+    if inc_sh not in wb.sheetnames:
+        return None
+    ws_inc = wb[inc_sh]
+    hdr = HEADER_ROW.get(bank, {}).get("inc", 4)
+    p = _parse_period_tuple(date_label)
+    if not p:
+        return None
+    y, q = p
+
+    # Цэвэр ашгийн мөр (ХХБ: 14, бусад: 13; нэрээр давхар баталгаажуулна)
+    profit_row = 14 if bank == "ХХБ" else 13
+    for r in range(hdr + 1, ws_inc.max_row + 1):
+        lab = normalize_row_label(ws_inc.cell(r, 1).value or "")
+        if bank == "ХХБ" and lab == "тайлант үеийн цэвэр ашиг":
+            profit_row = r
+            break
+        if bank != "ХХБ" and lab in ("татварын дараах ашиг", "татварын дараах ашиг алдагдал"):
+            profit_row = r
+            break
+
+    # (он, улирал) -> баганын үсэг
+    col_by_p: dict[tuple[int, int], str] = {}
+    for c in range(2, ws_inc.max_column + 1):
+        pp = _parse_period_tuple(ws_inc.cell(hdr, c).value)
+        if pp:
+            col_by_p[pp] = col_letter(c)
+
+    cur_l = col_by_p.get((y, q))
+    if not cur_l:
+        return None
+
+    if bank == "ХасБанк":
+        # Сүүлийн 4 улирлыг цуглуулах (жиш. 2026Q4 -> 26Q1..26Q4; 2027Q1 -> 26Q2..27Q1)
+        seq = []
+        cy, cq = y, q
+        for _ in range(4):
+            seq.append((cy, cq))
+            cq -= 1
+            if cq == 0:
+                cq = 4
+                cy -= 1
+        seq.reverse()
+        if all(sp in col_by_p for sp in seq):
+            return "=" + "+".join(f"'{inc_sh}'!{col_by_p[sp]}{profit_row}" for sp in seq)
+        # 4 улирал хүрэхгүй бол байгаа оны YTD-г жилчилнэ
+        same_yr = [col_by_p[(y, qq)] for qq in range(1, q + 1) if (y, qq) in col_by_p]
+        if same_yr:
+            f = ANNUAL_FACTOR[q]
+            inner = "+".join(f"'{inc_sh}'!{L}{profit_row}" for L in same_yr)
+            return f"=({inner})*{f}" if f != "1" else f"={inner}"
+        return None
+
+    # Хуримтлалын банкууд
+    if q == 4:
+        return f"='{inc_sh}'!{cur_l}{profit_row}"
+    prev_fy = col_by_p.get((y - 1, 4))
+    prev_sq = col_by_p.get((y - 1, q))
+    if prev_fy and prev_sq:
+        return f"='{inc_sh}'!{cur_l}{profit_row}+'{inc_sh}'!{prev_fy}{profit_row}-'{inc_sh}'!{prev_sq}{profit_row}"
+    f = ANNUAL_FACTOR[q]
+    return f"='{inc_sh}'!{cur_l}{profit_row}*{f}" if f != "1" else f"='{inc_sh}'!{cur_l}{profit_row}"
+
+
+def rebuild_ttm_formulas(wb, bank: str, date_label: str) -> int:
+    """Graham Number (B5:B9) болон Төрийн банк ногдол ашиг (B5, B6, гарчиг)
+    хуудсуудын TTM ашгийн томьёог одоогийн улиралд яг тааруулан дахин барина."""
+    ttm_f = _build_ttm_profit_formula(wb, bank, date_label)
+    if not ttm_f:
+        return 0
+    changed = 0
+    clean_d = str(date_label).replace("*", "").strip()
+
+    # 1. Graham Number (МХБ-ийн 5 банк)
+    if "Graham Number" in wb.sheetnames and bank in BANKS:
+        ws_g = wb["Graham Number"]
+        for r in range(5, min(ws_g.max_row + 1, 12)):
+            if str(ws_g.cell(r, 1).value or "").strip() == bank:
+                if ws_g.cell(r, 2).value != ttm_f:
+                    ws_g.cell(r, 2).value = ttm_f
+                    changed += 1
+                break
+
+    # 2. Төрийн банк ногдол ашиг
+    if bank == "Төрийн банк" and "Төрийн банк ногдол ашиг" in wb.sheetnames:
+        ws_sd = wb["Төрийн банк ногдол ашиг"]
+        _, last_b = get_excel_last_date(wb["Төрийн банк баланс"], HEADER_ROW["Төрийн банк"]["bal"])
+        eq_f = f"='Төрийн банк баланс'!{col_letter(last_b)}40"
+        if ws_sd["B5"].value != eq_f:
+            ws_sd["B5"].value = eq_f
+            changed += 1
+        if ws_sd["B6"].value != ttm_f:
+            ws_sd["B6"].value = ttm_f
+            changed += 1
+        for coord in ("A5", "A6", "A55"):
+            v = ws_sd[coord].value
+            if isinstance(v, str):
+                nv = re.sub(r"20\d\d/\d\d/\d\d", clean_d, v)
+                if nv != v:
+                    ws_sd[coord].value = nv
+                    changed += 1
+
+    return changed
+
+
+def update_statebank_detail_sheets(wb, date_label: str,
+                                   old_col_bal: int, new_col_bal: int,
+                                   old_col_inc: int, new_col_inc: int) -> int:
+    """Төрийн банкны шинэ улирал ороход 'Төрийн банк харьцаа' болон
+    'Төрийн банк динамик' (Б, В бүтэц) хуудсуудыг автоматаар шинэчилнэ."""
+    changed = 0
+    p = _parse_period_tuple(date_label)
+    if not p:
+        return 0
+    _, q = p
+    clean_d = str(date_label).replace("*", "").strip()
+    t_lbl = trend_date_label(date_label)
+    ob, nb = col_letter(old_col_bal), col_letter(new_col_bal)
+    oi, ni = col_letter(old_col_inc), col_letter(new_col_inc)
+    factor = ANNUAL_FACTOR[q]
+
+    # 1. Төрийн банк харьцаа: шинэ улирлын багана нэмэх (эсвэл байгааг шинэчлэх)
+    if "Төрийн банк харьцаа" in wb.sheetnames:
+        ws = wb["Төрийн банк харьцаа"]
+        target_col = None
+        for c in range(2, ws.max_column + 1):
+            if str(ws.cell(3, c).value or "").strip() == t_lbl:
+                target_col = c
+                break
+        if target_col is None:
+            # Сүүлийн хоосон биш томьёотой баганыг олно
+            last_c = max(
+                (c for c in range(2, ws.max_column + 1)
+                 if isinstance(ws.cell(5, c).value, str) and ws.cell(5, c).value.startswith("=")),
+                default=1,
+            )
+            target_col = last_c + 1
+        src_col = target_col - 1
+        if src_col >= 2:
+            h_cell = ws.cell(3, target_col, value=t_lbl)
+            copy_cell_style(ws.cell(3, src_col), h_cell)
+            src_let, tgt_let = col_letter(src_col), col_letter(target_col)
+            if src_let in ws.column_dimensions and ws.column_dimensions[src_let].width:
+                ws.column_dimensions[tgt_let].width = ws.column_dimensions[src_let].width
+            for r in range(4, ws.max_row + 1):
+                sv = ws.cell(r, src_col).value
+                if isinstance(sv, str) and sv.startswith("="):
+                    nv = re.sub(rf"('Төрийн банк баланс'!){ob}(\d+)", rf"\g<1>{nb}\2", sv)
+                    nv = re.sub(rf"('Төрийн банк орлого'!){oi}(\d+)", rf"\g<1>{ni}\2", nv)
+                    if r in (22, 23, 24) and _ANN_RE.search(nv):
+                        nv = _ANN_RE.sub(f"*{factor}", nv)
+                    if nv != sv or ws.cell(r, target_col).value != nv:
+                        cell = ws.cell(r, target_col, value=nv)
+                        copy_cell_style(ws.cell(r, src_col), cell)
+                        changed += 1
+
+    # 2. Төрийн банк динамик: Б (Хөрөнгийн бүтэц) ба В (Эх үүсвэрийн бүтэц)
+    if "Төрийн банк динамик" in wb.sheetnames:
+        ws = wb["Төрийн банк динамик"]
+        for coord in ("A15", "A25"):
+            v = ws[coord].value
+            if isinstance(v, str):
+                nv = re.sub(r"20\d\d/\d\d/\d\d", clean_d, v)
+                if nv != v:
+                    ws[coord].value = nv
+                    changed += 1
+        pat_bal = re.compile(rf"('Төрийн банк баланс'!){ob}(\d+)")
+        for r in range(16, ws.max_row + 1):
+            for c in (2, 3):
+                v = ws.cell(r, c).value
+                if isinstance(v, str) and v.startswith("="):
+                    nv = pat_bal.sub(rf"\g<1>{nb}\2", v)
+                    if nv != v:
+                        ws.cell(r, c).value = nv
+                        changed += 1
+
+    return changed
+
+
 PERIOD_LABEL_CELLS = {
     "Тайлбар": ["B5"],
     "Дашборд": ["A2", "A4", "A8", "A14"],
     "Харьцуулалт (9 банк)": ["A2", "A4", "A11", "A12", "A18"],
     "Активын чанар": ["A2", "A4"],
+    "Graham Number": ["A2"],
     "CAMELS дүгнэлт": ["A8"],
     "Гүйцэх — ногдол ашиг": ["A4"],
 }
@@ -977,14 +1124,8 @@ NON_MSE_BANKS = "Капитрон, Ариг, Богд, Транс банк"
 
 
 def update_period_labels(wb, old_date: str, new_date: str, all_five_updated: bool = True) -> int:
-    """
-    Дашборд, Харьцуулалт, Активын чанар, CAMELS, Гүйцэх, Тайлбар хуудсуудын
-    ГАРЧИГТ гараар бичигдсэн огноог ("2026/06/30", "2026 H1", "FY2025") шинэчилнэ.
-    Бот үүнийг өмнө нь огт хийдэггүй байсан тул Q3 workbook-д хуучин огноо үлдсэн.
-    МХБ-ийн бус 4 банк (бот хамаарахгүй) хоцорч байдаг тул "Бүх 9 банк" гэсэн
-    мэдэгдлийг "МХБ-ийн 5 банк <шинэ>; бусад 4 банк <хуучин>" болгоно. Зөвхөн
-    5 банк бүгд шинэчлэгдсэн үед (аль нэг нь хоцорсон бол гараар) ажиллана.
-    """
+    """Дашборд, Харьцуулалт, Активын чанар, Graham Number, CAMELS, Гүйцэх,
+    Тайлбар хуудсуудын гарчгийн огноог шинэчилнэ."""
     if not all_five_updated:
         print("  ⚠ 5 банк бүгд шинэчлэгдээгүй тул гарчгийн огноог гараар шинэчилнэ үү")
         return 0
@@ -1023,9 +1164,10 @@ def col_letter(n: int) -> str:
 
 
 def repoint_snapshot_formulas(wb, bank: str, old_col_bal: int, new_col_bal: int,
-                               old_col_inc: int, new_col_inc: int) -> int:
-    """SNAPSHOT_SHEETS доtorh, тухайн банкны баланс/орлого хуудас руу
-    заасан бүх томьёог хуучин баганаас шинэ багана руу дахин чиглүүлнэ."""
+                              old_col_inc: int, new_col_inc: int) -> int:
+    """SNAPSHOT_SHEETS доторх тухайн банкны баланс/орлого томьёог шинэ багана руу
+    шилжүүлнэ. Мөн Graham Number TTM томьёо болон Төрийн банкны дэлгэрэнгүй
+    хуудсуудыг (харьцаа, ногдол ашиг, динамик) зэрэг шинэчилнэ."""
     old_b, new_b = col_letter(old_col_bal), col_letter(new_col_bal)
     old_i, new_i = col_letter(old_col_inc), col_letter(new_col_inc)
     pat_bal = re.compile(rf"('{re.escape(bank)} баланс'!){old_b}(\d+)")
@@ -1037,12 +1179,26 @@ def repoint_snapshot_formulas(wb, bank: str, old_col_bal: int, new_col_bal: int,
         ws = wb[sheet]
         for row in ws.iter_rows():
             for cell in row:
+                # Graham Number B багана нь TTM ашиг тул доор rebuild_ttm_formulas шинэчилнэ
+                if sheet == "Graham Number" and cell.column == 2:
+                    continue
                 if isinstance(cell.value, str) and cell.value.startswith("="):
                     new_val = pat_bal.sub(rf"\g<1>{new_b}\2", cell.value)
                     new_val = pat_inc.sub(rf"\g<1>{new_i}\2", new_val)
                     if new_val != cell.value:
                         cell.value = new_val
                         changed += 1
+
+    bal_sh = f"{bank} баланс"
+    if bal_sh in wb.sheetnames:
+        hdr_b = HEADER_ROW.get(bank, {}).get("bal", 4)
+        date_label = str(wb[bal_sh].cell(hdr_b, new_col_bal).value or "").strip()
+        if date_label:
+            changed += rebuild_ttm_formulas(wb, bank, date_label)
+            if bank == "Төрийн банк":
+                changed += update_statebank_detail_sheets(
+                    wb, date_label, old_col_bal, new_col_bal, old_col_inc, new_col_inc
+                )
     return changed
 
 
@@ -1052,83 +1208,101 @@ def trend_date_label(date_label: str) -> str:
 
 
 def add_trend_columns(wb, bank: str, date_label: str,
-                       old_col_bal: int, new_col_bal: int,
-                       old_col_inc: int, new_col_inc: int) -> int:
-    """TREND_BLOCKS-д заасан хуудсуудад тухайн банкны мөрөнд шинэ багана
-    нэмнэ. ЧУХАЛ: баганы үсгийг trend-хуудасны ӨМНӨХ баганаас "+1" гэж
-    ТААМАГЛАХГҮЙ — учир нь зарим банк (жиш. Хаан банк) эх баланс/орлого
-    хуудсандаа түүхэн шалтгаанаар илүү баганатай (dutuu улирал нөхсөн)
-    тул баганы индекс бусад банктай зэрэгцэхгүй байж болно. Оронд нь
-    main()-с ирсэн БОДИТ old_col/new_col-ыг ашиглаж, тэдгээрийн ЯГ ТУХАЙН
-    баганы үсгийг л томьёон дотор орлуулна.
-    """
-    offset = BANK_TREND_OFFSET.get(bank)
-    if offset is None:
-        return 0
-    trend_label = trend_date_label(date_label)
-    old_b, new_b = col_letter(old_col_bal), col_letter(new_col_bal)
-    old_i, new_i = col_letter(old_col_inc), col_letter(new_col_inc)
+                      old_col_bal: int, new_col_bal: int,
+                      old_col_inc: int, new_col_inc: int) -> int:
+    """TREND_BLOCKS хуудсуудад 9 банкны аль ч мөрөнд шинэ улирлын багана нэмнэ.
+    Банкийг A баганын нэрээр олж, блок бүрийн 'Банк / Улирал' толгой болон
+    баганын өргөнийг бүрэн бөглөнө."""
+    label = trend_date_label(date_label)
+    ob, nb = col_letter(old_col_bal), col_letter(new_col_bal)
+    oi, ni = col_letter(old_col_inc), col_letter(new_col_inc)
+    pat_bal = re.compile(rf"('{re.escape(bank)} баланс'!){ob}(\d+)")
+    pat_inc = re.compile(rf"('{re.escape(bank)} орлого'!){oi}(\d+)")
     changed = 0
-    for sheet, blocks in TREND_BLOCKS.items():
+    for sheet in TREND_BLOCKS:
         if sheet not in wb.sheetnames:
             continue
         ws = wb[sheet]
-        header_row = blocks[0][0] - 1  # "Банк / Улирал" мөр нь эхний банкны мөрөөс яг 1 дээш
+        hdr_rows = [
+            r for r in range(1, ws.max_row + 1)
+            if str(ws.cell(r, 1).value or "").strip().lower().startswith("банк / улирал")
+        ]
+        if not hdr_rows:
+            continue
 
-        # Энэ огнооны багана аль хэдийн байгаа эсэхийг header мөрөөс шалгах
         target_col = None
         for c in range(2, ws.max_column + 1):
-            if str(ws.cell(header_row, c).value).strip() == trend_label:
+            if any(str(ws.cell(h, c).value or "").strip() == label for h in hdr_rows):
                 target_col = c
                 break
-        prev_col = target_col - 1 if target_col else ws.max_column
         if target_col is None:
-            target_col = ws.max_column + 1
+            last_hdr_col = max(
+                (c for c in range(2, ws.max_column + 1)
+                 if any(ws.cell(h, c).value not in (None, "") for h in hdr_rows)),
+                default=1,
+            )
+            target_col = last_hdr_col + 1
 
-        for block_row, kind, _src_row in blocks:
-            r = block_row + offset
-            old_formula = ws.cell(r, prev_col).value
-            if not (isinstance(old_formula, str) and old_formula.startswith("=")):
+        prev_let, tgt_let = col_letter(target_col - 1), col_letter(target_col)
+        if prev_let in ws.column_dimensions and ws.column_dimensions[prev_let].width:
+            ws.column_dimensions[tgt_let].width = ws.column_dimensions[prev_let].width
+
+        for r in range(1, ws.max_row + 1):
+            if str(ws.cell(r, 1).value or "").strip() != bank:
                 continue
-            old_letter, new_letter = (old_b, new_b) if kind == "bal" else (old_i, new_i)
-            if not re.search(rf"!{old_letter}\d+", old_formula):
-                continue  # өмнөх баганын томьёо өөр эх багана заасан — дарж бичихгүй
-            new_formula = re.sub(rf"!{old_letter}(\d+)", rf"!{new_letter}\1", old_formula)
-            new_cell = ws.cell(r, target_col, value=new_formula)
-            copy_cell_style(ws.cell(r, prev_col), new_cell)
+            src_c = next(
+                (c for c in range(target_col - 1, 1, -1)
+                 if isinstance(ws.cell(r, c).value, str) and ws.cell(r, c).value.startswith("=")),
+                None,
+            )
+            if src_c is None:
+                continue
+            f = ws.cell(r, src_c).value
+            f2 = pat_bal.sub(rf"\g<1>{nb}\2", f)
+            f2 = pat_inc.sub(rf"\g<1>{ni}\2", f2)
+            if f2 == f:
+                continue
+            cell = ws.cell(r, target_col, value=f2)
+            copy_cell_style(ws.cell(r, src_c), cell)
             changed += 1
 
-        if header_row >= 1:
-            h_cell = ws.cell(header_row, target_col, value=trend_label)
-            copy_cell_style(ws.cell(header_row, prev_col), h_cell)
+        for h in hdr_rows:
+            if ws.cell(h, target_col).value in (None, ""):
+                h_cell = ws.cell(h, target_col, value=label)
+                copy_cell_style(ws.cell(h, target_col - 1), h_cell)
     return changed
 
 
 # ── 5. Telegram мэдэгдэл ────────────────────────────────────────────────
-def send_telegram_message(text: str):
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+def send_telegram_message(text: str) -> bool:
+    tok = os.environ.get("TELEGRAM_BOT_TOKEN") or TELEGRAM_BOT_TOKEN
+    chat = os.environ.get("TELEGRAM_CHAT_ID") or TELEGRAM_CHAT_ID
+    if not tok or not chat:
         print("  ℹ TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID тохируулаагүй тул Telegram алгасав")
         print("  --- Мэдэгдлийн агуулга ---")
         print(text)
-        return
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+        return False
+    url = f"https://api.telegram.org/bot{tok}/sendMessage"
     try:
-        resp = requests.post(url, data={"chat_id": TELEGRAM_CHAT_ID, "text": text, "parse_mode": "HTML"}, timeout=15)
+        resp = requests.post(url, data={"chat_id": chat, "text": text, "parse_mode": "HTML"}, timeout=15)
         resp.raise_for_status()
+        try:
+            body = resp.json()
+            if isinstance(body, dict) and body.get("ok") is False:
+                print(f"  ⚠ Telegram API алдаа: {body}")
+                return False
+        except ValueError:
+            pass
         print("  ✓ Telegram мэдэгдэл илгээгдлээ")
+        return True
     except Exception as e:
         print(f"  ⚠ Telegram илгээхэд алдаа гарлаа: {e}")
+        return False
 
 
 # ── 6. Үндсэн урсгал ─────────────────────────────────────────────────────
 def resolve_excel_path() -> str | None:
-    """
-    Jupyter/Colab орчинд шууд (jupyter-ийн % эсвэл import-оор) ажиллуулбал
-    sys.argv[1] "-f /root/.local/share/jupyter/runtime/kernel-xxx.json" гэсэн
-    Jupyter-ийн ӨӨРИЙН аргумент байдаг — таны ЭНЭ ГАРСАН "-f олдсонгүй" алдаа
-    яг үүнээс болсон. Иймд эхлээд argv-аас бодит .xlsx зам хайж, олдохгүй
-    бол одоогийн хавтас доtorh цорын ганц .xlsx файлыг автоматаар олж авна.
-    """
+    """CLI болон Jupyter/Colab орчинд .xlsx файлын замыг найдвартай олно."""
     for a in sys.argv[1:]:
         if a.lower().endswith(".xlsx") and Path(a).exists():
             return a
@@ -1150,11 +1324,8 @@ def main():
     if excel_path is None:
         print("Ашиглах:")
         print("  Терминалаас:  python3 bank_financials_bot.py <excel_file.xlsx> [--check]")
-        print("  Colab/Jupyter-ээс (АНХААР: ! тэмдэг заавал хэрэгтэй — commands ажиллуулна,")
-        print("  Python код гэж биш):")
-        print('    !python3 bank_financials_bot.py "Есөн_банк_шинжилгээ2026-06-30.xlsx"')
-        print("  Эсвэл: файлаа скрипттэй ЯГ НЭГ хавтаст байрлуулаад аргументгүйгээр ажиллуулж болно")
-        print("  (тэр үед цорын ганц .xlsx файлыг автоматаар олно).")
+        print("  Colab/Jupyter-ээс:")
+        print('    !python3 bank_financials_bot.py "docs/Есөн_банк_шинжилгээ.xlsx"')
         sys.exit(1)
 
     if not Path(excel_path).exists():
@@ -1169,13 +1340,8 @@ def main():
     for bank, info in BANKS.items():
         print(f"\n{'='*60}\n🔍 {bank} ({info['ticker']}, id={info['id']})")
 
-        # 1. Аль улирлын тайлан хамгийн сүүлд гарсныг тодорхойлно (зөвхөн
-        #    он/улирал, ӨГӨГДӨЛ АВАХГҮЙ)
         site_raw = None
         if bank == "Голомт" and "--golomt-site" in sys.argv:
-            # МХБ-д Голомтын шинэ улирлын файл гараагүй үед банкны өөрийн IR
-            # хуудсыг (master-ийн Голомт sheet-ийг бүтээсэн яг тэр загвар) эх
-            # сурвалж болгоно. Хамгийн сүүлийн улирлыг тэр хуудаснаас авна.
             try:
                 site = fetch_golomt_site()
             except Exception as e:
@@ -1202,7 +1368,6 @@ def main():
             api_date = quarter_end_date(quarter_info["year"], quarter_info["quarter"])
             print(f"  MSE дээрх сүүлийн тайлан: {quarter_info['heading']} -> {api_date}")
 
-        # 2. Excel дэх сүүлийн огноо
         ws_bal = wb[f"{bank} баланс"]
         ws_inc = wb[f"{bank} орлого"]
         hdr_bal = HEADER_ROW[bank]["bal"]
@@ -1211,17 +1376,13 @@ def main():
         excel_date_inc, last_col_inc = get_excel_last_date(ws_inc, hdr_inc)
         print(f"  Excel дэх сүүлийн огноо: {excel_date_bal}")
 
-        # 3. Харьцуулах — шинэ бол л үргэлжлүүлнэ
         if api_date.replace("*", "") <= excel_date_bal.replace("*", ""):
-            print(f"  ✓ Аль хэдийн сүүлийн үеийн мэдээлэлтэй байна, алгасав")
+            print("  ✓ Аль хэдийн сүүлийн үеийн мэдээлэлтэй байна, алгасав")
             telegram_lines.append(f"✓ {bank}: {excel_date_bal} (шинэчлэл шаардлагагүй)")
             continue
 
         print(f"  🌟 ШИНЭ тайлан олдлоо: {excel_date_bal} -> {api_date}")
-        any_updated = True
 
-        # 1b. Албан ёсны .xls/.xlsx тайлан файлыг татна — ЦОРЫН ГАНЦ эх
-        #     сурвалж (HTML хуудаснаас ямар ч утга авахгүй)
         if site_raw is not None:
             report = {"raw_labels": site_raw, "source": GOLOMT_SITE_URL}
         else:
@@ -1232,10 +1393,8 @@ def main():
                 print(f"  ⚠ Тайлан файл татахад алдаа гарлаа: {e}")
 
         if not report or not report.get("raw_labels"):
-            print(f"  ❌ Албан ёсны тайлан файл олдсонгүй эсвэл задлагдсангүй — "
-                  f"энэ банкийг алгасав (утгагүй/дутуу өгөгдөл бичихгүй)")
-            telegram_lines.append(f"❌ {bank}: {excel_date_bal} → {api_date} — "
-                                   f"тайлан файл олдсонгүй, шинэчлэгдсэнгүй")
+            print("  ❌ Албан ёсны тайлан файл олдсонгүй эсвэл задлагдсангүй — алгасав")
+            telegram_lines.append(f"❌ {bank}: {excel_date_bal} → {api_date} — тайлан файл олдсонгүй")
             continue
 
         raw_labels = report["raw_labels"]
@@ -1245,26 +1404,23 @@ def main():
             telegram_lines.append(f"🆕 {bank}: {excel_date_bal} -> {api_date} (--check горим, бичихгүй)")
             continue
 
-        # 4. Бичих — тайлан файлаас ирсэн БҮХ талбарыг Excel-ийн бодит
-        #    мөрийн шошготой тааруулж, боломжтой болгоныг нь бичнэ
+        any_updated = True
         new_col_bal = last_col_bal + 1
         new_col_inc = last_col_inc + 1
         written_bal, empty_bal = write_new_quarter_full(ws_bal, hdr_bal, new_col_bal, api_date, raw_labels)
         written_inc, empty_inc = write_new_quarter_full(
             ws_inc, hdr_inc, new_col_inc, api_date, raw_labels,
-            cumulative_flow=(bank == "ХасБанк"))
+            cumulative_flow=(bank == "ХасБанк"),
+        )
 
         if bank == "ХасБанк":
             n_fixed = fix_khasbank_cumulative_to_standalone(ws_inc, hdr_inc, new_col_inc, api_date)
-            print(f"  ✓ ХасБанк орлого: {n_fixed} мөрийг H1-хуримтлалаас Q2-дан дүн рүү хөрвүүлэв")
+            print(f"  ✓ ХасБанк орлого: {n_fixed} мөрийг хуримтлалаас дан дүн рүү хөрвүүлэв")
 
-        print(f"  ✓ Баланс: {len(written_bal)} мөр бичигдлээ | Орлого: {len(written_inc)} мөр бичигдлээ")
+        print(f"  ✓ Баланс: {len(written_bal)} мөр | Орлого: {len(written_inc)} мөр бичигдлээ")
         if empty_bal or empty_inc:
-            print(f"  ⚠ Тохирол олдоогүй, хоосон үлдсэн мөрүүд: "
-                  f"баланс={empty_bal[:5]}{'...' if len(empty_bal)>5 else ''}, "
-                  f"орлого={empty_inc[:5]}{'...' if len(empty_inc)>5 else ''}")
+            print(f"  ⚠ Хоосон үлдсэн мөрүүд: баланс={empty_bal[:5]}, орлого={empty_inc[:5]}")
 
-        # 4b. Доод урсгалын хуудсуудыг шинэчлэх
         n_repointed = repoint_snapshot_formulas(wb, bank, last_col_bal, new_col_bal, last_col_inc, new_col_inc)
         if bank == "ХасБанк":
             n_ytd = rebuild_khasbank_ytd(wb, api_date)
@@ -1274,15 +1430,13 @@ def main():
         print(f"  ✓ Жилчлэлийн коэффициент: {n_ann} томьёо шинэчлэгдлээ")
         n_trend = add_trend_columns(wb, bank, api_date, last_col_bal, new_col_bal, last_col_inc, new_col_inc)
         n_ratio = update_ratio_sheet(wb, bank, api_date, raw_labels) if UPDATE_RATIO_SHEET else 0
-        print(f"  ✓ Дашборд/Харьцуулалт г.м. {n_repointed} нүд дахин чиглүүлэгдлээ; "
-              f"trend хуудсанд {n_trend} шинэ багана нэмэгдлээ; "
-              + (f"Зохистой харьцаанд {n_ratio}/5 харьцаа бичигдлээ" if UPDATE_RATIO_SHEET
-                 else "Зохистой харьцаа хөндөгдөөгүй"))
+        print(f"  ✓ Доод урсгал: {n_repointed} snapshot/TTM нүд; {n_trend} trend нүд"
+              + (f"; Зохистой харьцаа {n_ratio}/5" if UPDATE_RATIO_SHEET else ""))
 
         empty_summary = ""
         if empty_bal or empty_inc:
             all_empty = (empty_bal + empty_inc)[:8]
-            empty_summary = f"\n   ⚠️ Тохирол олдоогүй ({len(empty_bal)+len(empty_inc)} мөр): {', '.join(all_empty)}{'...' if len(empty_bal)+len(empty_inc) > 8 else ''} — эдгээрийг гараар шалгана уу."
+            empty_summary = f"\n   ⚠️ Тохирол олдоогүй ({len(empty_bal)+len(empty_inc)} мөр): {', '.join(all_empty)}{'...' if len(empty_bal)+len(empty_inc) > 8 else ''}"
         telegram_lines.append(
             f"🆕 <b>{bank}</b>: {excel_date_bal} → <b>{api_date}</b>\n"
             f"   Баланс: {len(written_bal)} мөр, Орлого: {len(written_inc)} мөр амжилттай бичигдлээ."
@@ -1303,11 +1457,12 @@ def main():
             print(f"  ✓ Гарчгийн огноо: {n_lbl} нүд шинэчлэгдлээ")
         wb.save(excel_path)
         print(f"\n✓ {excel_path} хадгалагдлаа")
-        print("\n🔄 Дахин тооцоолж байна (Дашборд, Харьцуулалт г.м. бусад хуудсууд шинэчлэгдэнэ)...")
+        print("\n🔄 Дахин тооцоолж байна...")
         recalc_workbook(excel_path)
     else:
         print("\nℹ Ямар ч банкинд шинэ тайлан олдсонгүй — файл өөрчлөгдөөгүй")
 
+    wb.close()
     send_telegram_message("\n\n".join(telegram_lines))
 
 
