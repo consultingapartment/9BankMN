@@ -344,8 +344,13 @@ STATEMENT_KEYS = (
     "нийт хөрөнгө",
     "хөрөнгийн дүн",
     "хүүгийн орлого",
+    "хүүгийн цэвэр орлого",
     "татварын дараах",
+    "татварын өмнөх",
+    "цэвэр ашиг",
     "орлого, зардлын",
+    "орлогын дэлгэрэнгүй",
+    "орлогын тайлан",
     "тэнцлийн",
 )
 RATIO_KEYS = ("зохистой харьцаа", "харьцааны шалгуур")
@@ -353,6 +358,8 @@ RATIO_KEYS = ("зохистой харьцаа", "харьцааны шалгу�
 
 def _col_period(text: str):
     t = (text or "").strip()
+    if not t or len(t) > 45:
+        return None
     m = COLQ_RE.search(t)
     if m:
         return int(m.group(1)), ROMAN[m.group(2).lower()]
@@ -362,7 +369,8 @@ def _col_period(text: str):
     m = re.search(r"(20\d\d)\s*[./-]\s*(\d{1,2})\s*[./-]\s*(\d{1,2})", t)
     if m and (int(m.group(2)), int(m.group(3))) in QEND:
         return int(m.group(1)), QEND[(int(m.group(2)), int(m.group(3)))]
-    return None
+    # "2026 оны 3-р улирал" / "2026 оны III улирал" гэх мэт толгойн нүд
+    return detect_period(t)
 
 
 def _cell_num(s: str):
@@ -405,22 +413,23 @@ def table_periods(content_html: str, context: str = "") -> dict[tuple[int, int],
             continue
         rows = [_expand_tr(tr) for tr in tbl.find_all("tr")]
 
-        # Толгой мөрөөс (баганын индекс -> улирал) зураглал болон шошгоны баганын индексийг олох
+        # Толгой мөрөөс (баганын индекс -> улирал) зураглал олох
+        # Анхаар: шошгоны нүд >30 тэмдэгттэй байж болно (жиш. "Орлогын дэлгэрэнгүй тайлангийн зүйл"),
+        # харин өгөгдлийн мөрийн урт толгойтой тэнцүү бол _expand_tr аль хэдийн colspan-ийг тэгшилсэн тул delta=0.
         col_map: list[tuple[int, tuple[int, int]]] = []
-        hdr_label_idx: int | None = None
         hdr_row_idx: int = -1
-        for ri, r in enumerate(rows[:4]):
-            if any(bot.CYRILLIC_RE.search(c) and len(c) > 30 for c in r):
-                continue
+        hdr_len: int = 0
+        for ri, r in enumerate(rows[:6]):
             found_cols = [(ci, p) for ci, c in enumerate(r) if (p := _col_period(c)) is not None]
-            if found_cols:
-                col_map = found_cols
-                hdr_row_idx = ri
-                hdr_label_idx = next(
-                    (ci for ci, c in enumerate(r) if ci < found_cols[0][0] and bot.CYRILLIC_RE.search(c)),
-                    found_cols[0][0] - 1,
-                )
-                break
+            if not found_cols:
+                continue
+            # Хэрэв 1 л улирал олдсон бөгөөд мөр нь урт тайлбар текст байвал (жиш. хүснэгтийн гарчиг биш өгүүлбэр) алгасна
+            if len(found_cols) == 1 and any(len(c) > 65 for c in r):
+                continue
+            col_map = found_cols
+            hdr_row_idx = ri
+            hdr_len = len(r)
+            break
 
         single_period = None
         if not col_map:
@@ -442,8 +451,9 @@ def table_periods(content_html: str, context: str = "") -> dict[tuple[int, int],
                 continue
 
             if col_map:
-                # Шошгоны багана зөрсөн бол (жиш. толгой дугааргүй, мөр дугаартай) шилжүүлгийг тооцно
-                delta = (li - hdr_label_idx) if hdr_label_idx is not None else 0
+                # _expand_tr нь colspan-ийг тэгшилсэн тул len(r) == hdr_len үед delta=0;
+                # зөвхөн мөрийн баганын тоо толгойноос зөрсөн үед (жиш. толгой дугаарын баганагүй) шилжүүлнэ.
+                delta = len(r) - hdr_len if len(r) != hdr_len else 0
                 row_pairs: list[tuple[tuple[int, int], float]] = []
                 has_pct = False
                 for col_idx, per in col_map:
@@ -578,6 +588,19 @@ def candidates_for(min_period, reports_dir: Path, reports: list[dict] | None = N
             )
             os.replace(tmp, path)
         print(f"  · {path.name}: {len(raw)} шошго (нийтлэлийн хүснэгт)")
+        if not any(k in raw for k in ("Хүүгийн орлого", "Татварын дараах ашиг", "Татварын өмнөх ашиг")):
+            # Орлогын мөр олдоогүй үед тухайн нийтлэл дотор ямар хүснэгтүүд байгааг оношилно
+            from bs4 import BeautifulSoup as _BS
+            for p_obj in (posts or []):
+                if p_obj.get("id") in slot["post_ids"]:
+                    c_html = (p_obj.get("content") or {}).get("rendered", "") if isinstance(p_obj.get("content"), dict) else str(p_obj.get("content") or "")
+                    s_dbg = _BS(c_html, "html.parser")
+                    tbls = s_dbg.find_all("table")
+                    hdrs = [
+                        [c.get_text(" ", strip=True)[:30] for c in t.find("tr").find_all(["td", "th"])][:6]
+                        for t in tbls if t.find("tr")
+                    ]
+                    print(f"  ℹ Капитрон id={p_obj.get('id')} дотор {len(tbls)} хүснэгт, эхний мөрүүд: {hdrs}")
         cands.append({
             "url": f"{API}/posts/{slot['post_ids'][0]}",
             "path": path,
