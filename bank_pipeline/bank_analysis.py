@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import os
 import re
 import statistics
 from datetime import date
@@ -38,8 +39,35 @@ STANDALONE_INCOME = {"ХасБанк"}          # орлого улирлын Д
 STANDALONE_FROM = {"ХасБанк": (2025, 1)}
 ANNUAL = {1: 4.0, 2: 2.0, 3: 4.0 / 3.0, 4: 1.0}
 PERIOD_MN = {1: "1-р улирал (3 сар)", 2: "эхний хагас жил (H1)", 3: "9 сар", 4: "бүтэн жил"}
+PERIOD_MN_GEN = {1: "1-р улирлын (3 сарын)", 2: "эхний хагас жилийн (H1)", 3: "9 сарын", 4: "бүтэн жилийн"}
 PERIOD_SHORT = {1: "3 сар", 2: "H1", 3: "9 сар", 4: "FY"}
 QUARTER_ROMAN = {1: "I", 2: "II", 3: "III", 4: "IV"}
+_BANK_GEN = {
+    "Төрийн банк": "Төрийн банкны",
+    "ХасБанк": "ХасБанкны",
+    "ХХБ": "ХХБ-ны",
+    "Голомт": "Голомтын",
+    "Хаан банк": "Хаан банкны",
+    "Капитрон": "Капитроны",
+    "Ариг банк": "Ариг банкны",
+    "Богд банк": "Богд банкны",
+    "Транс банк": "Транс банкны",
+}
+
+
+def mn_genitive(bank: str) -> str:
+    if bank in _BANK_GEN:
+        return _BANK_GEN[bank]
+    if bank.lower().endswith("банк"):
+        return f"{bank}ны"
+    return f"{bank}-ны"
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
 
 # Шошго (норчигжсон) -> үзүүлэлт. Эхний олдсоныг авна.
 BAL_KEYS = {
@@ -124,7 +152,10 @@ class BankData:
                     if r is not None:
                         v = ws.cell(r, c).value
                         if isinstance(v, (int, float)) and not isinstance(v, bool):
-                            vals[key] = float(v)
+                            val = float(v)
+                            if key == "nonint_expense":
+                                val = abs(val)
+                            vals[key] = val
                             break
             if vals:
                 out[qkey(h)] = vals
@@ -260,7 +291,8 @@ def compute_bank(bd: BankData, k: tuple[int, int]) -> dict:
         "roe": pct(profit * ann, equity) if profit is not None else None,
         "roa": pct(profit * ann, assets) if profit is not None else None,
         "nim": pct(nii * ann, assets) if nii is not None else None,
-        "cost_income": pct(nonint_exp, (nii or 0) + (nonint_inc or 0)) if None not in (nonint_exp, nii, nonint_inc) else None,
+        "cost_income": (pct(abs(nonint_exp), nii + nonint_inc)
+                        if None not in (nonint_exp, nii, nonint_inc) and (nii + nonint_inc) > 0 else None),
         "provision_exp_ytd": bd.ytd(k, "provision_exp"),
         "npl": npl, "gross_loans": gross, "npl_ratio": pct(npl, gross),
         "coverage": pct(abs(prov), npl) if prov is not None else None,
@@ -308,7 +340,7 @@ def valuation(metrics: dict, prices: dict, shares: dict, ownership: dict | None 
         qend_iso = m["date"].replace("/", "-")
         qd, qp = price_on_or_before(prices, bank, qend_iso)
         out[bank] = {
-            "eps": round(eps, 1) if eps else None, "bvps": round(bvps, 1) if bvps else None,
+            "eps": round(eps, 1) if eps is not None else None, "bvps": round(bvps, 1) if bvps is not None else None,
             "pe": round(last_p / eps, 2) if (last_p and eps and eps > 0) else None,
             "pb": round(last_p / bvps, 2) if (last_p and bvps) else None,
             "shares": sh, "ttm_profit": round(ttm) if ttm is not None else None,
@@ -339,6 +371,10 @@ def fp(x, sign=False):
     return f"{x * 100:+.1f}%" if sign else f"{x * 100:.1f}%"
 
 
+def fp2(x):
+    return "—" if x is None else f"{x * 100:.2f}%"
+
+
 def ownership_highlights(vals: dict, ownership: dict, period) -> list[str]:
     """Эзэмшлийн бүтцийн дүгнэлт: өмнөх улирлын эцсээс хойшх өөрчлөлтүүд + эзэмшигчдийн огцом өсөлт."""
     if not ownership:
@@ -354,11 +390,12 @@ def ownership_highlights(vals: dict, ownership: dict, period) -> list[str]:
     if u:
         top = sorted(u, key=lambda t: -t[1]["holders_3m"])[:2]
         lines.append("5%-иас ДООШ эзэмшигчдийн тоо 3 сард хамгийн хурдан өссөн: "
-                     + ", ".join(f"{b} ({x['holders_3m']:+.1%}, {x['holders']:,.0f} эзэмшигч)" for b, x in top) + ".")
+                     + ", ".join(f"{b} ({fp(x.get('holders_3m'), True)}, {f0(x.get('holders'))} эзэмшигч)" for b, x in top) + ".")
     o = [(b, v["over5"]) for b, v in vals.items() if v.get("over5")]
     if o:
         lines.append("5%-иас ДЭЭШ эзэмшигчид (тоо / эзлэх хувь): "
-                     + ", ".join(f"{b} {x['holders']:.0f} / {x['pct']:.1%}" for b, x in sorted(o, key=lambda t: -t[1]['pct'])) + ".")
+                     + ", ".join(f"{b} {f0(x.get('holders'))} / {fp(x.get('pct'))}"
+                                 for b, x in sorted(o, key=lambda t: -(t[1].get("pct") or 0))) + ".")
     ff = [(b, v["ff_pct"], v.get("ff_mcap")) for b, v in vals.items() if v.get("ff_pct") is not None]
     if ff:
         b, pct_, cap = min(ff, key=lambda t: t[1])
@@ -440,18 +477,23 @@ def make_charts(all_data: dict[str, BankData], metrics: dict, out_dir: Path, val
     plt.close(fig)
     paths.append(p)
 
-    # 2. ROE vs NPL (бүх банк)
-    fig, ax = plt.subplots(figsize=(7, 4.5))
+    # 2. ROE vs NPL (бүх банк) — шошгыг давхцуулахгүй байрлуулна
+    import advanced_ratios as _ar
+    fig, ax = plt.subplots(figsize=(7.6, 4.8))
+    roe_pts = []
     for b, m in metrics.items():
         if m["roe"] is None or m["npl_ratio"] is None:
             continue
-        ax.scatter(m["npl_ratio"] * 100, m["roe"] * 100, s=max(30, (m["assets"] or 0) / 1e5))
-        ax.annotate(b, (m["npl_ratio"] * 100, m["roe"] * 100), fontsize=8, xytext=(4, 4), textcoords="offset points")
+        x_, y_ = m["npl_ratio"] * 100, m["roe"] * 100
+        ax.scatter(x_, y_, s=max(35, (m["assets"] or 0) / 1e5), alpha=.75, edgecolors="#ffffff", linewidth=1.2, zorder=3)
+        roe_pts.append((b, x_, y_))
     ax.set_xlabel("Чанаргүй зээлийн харьцаа, %")
     ax.set_ylabel("ROE (жилийн хэмжээст), %")
     ax.set_title("Өгөөж ба эрсдэл (бөмбөлгийн хэмжээ = нийт хөрөнгө)")
     ax.grid(alpha=.3)
+    ax.margins(x=.16, y=.16)
     fig.tight_layout()
+    _ar._label_points(ax, roe_pts, fontsize=8)
     p = out_dir / "chart_roe_npl.png"
     fig.savefig(p, dpi=150)
     plt.close(fig)
@@ -473,21 +515,22 @@ def make_charts(all_data: dict[str, BankData], metrics: dict, out_dir: Path, val
     # 4. P/B ба ROE, бөмбөлөг = чөлөөт эргэлтийн үнэлгээ (ҮЦТХТ байвал)
     pts = [(b, v) for b, v in (valuation_data or {}).items() if v.get("pb") and metrics.get(b, {}).get("roe") is not None]
     if pts:
-        fig, ax = plt.subplots(figsize=(7, 4.5))
-        for i, (b, v) in enumerate(sorted(pts, key=lambda t: metrics[t[0]]["roe"])):
+        fig, ax = plt.subplots(figsize=(7.6, 4.8))
+        pb_pts = []
+        for b, v in sorted(pts, key=lambda t: metrics[t[0]]["roe"]):
             roe = metrics[b]["roe"] * 100
-            size = max(40, (v.get("ff_mcap") or v.get("mcap") or 0) / 600)
-            ax.scatter(roe, v["pb"], s=size, alpha=.6)
-            lab = b + (f"\nчөлөөт {v['ff_pct']:.1%}" if v.get("ff_pct") is not None else "")
-            ax.annotate(lab, (roe, v["pb"]), fontsize=8, textcoords="offset points",
-                        xytext=(8, 6) if i % 2 == 0 else (8, -22))   # хөрш шошго давхцахгүй
-        ax.margins(x=.12, y=.18)
+            size = max(45, (v.get("ff_mcap") or v.get("mcap") or 0) / 600)
+            ax.scatter(roe, v["pb"], s=size, alpha=.65, edgecolors="#ffffff", linewidth=1.2, zorder=3)
+            lab = b + (f" ({v['ff_pct']:.1%})" if v.get("ff_pct") is not None else "")
+            pb_pts.append((lab, roe, v["pb"]))
+        ax.margins(x=.18, y=.20)
         ax.axhline(1, color="grey", lw=.8, ls="--")
         ax.set_xlabel("ROE (жилийн хэмжээст), %")
         ax.set_ylabel("P/B")
-        ax.set_title("Үнэлгээ ба өгөөж (бөмбөлөг = чөлөөт эргэлтийн зах зээлийн үнэлгээ)")
+        ax.set_title("Үнэлгээ ба өгөөж (хаалтанд чөлөөт эргэлтийн хувь; бөмбөлөг = үнэлгээ)")
         ax.grid(alpha=.3)
         fig.tight_layout()
+        _ar._label_points(ax, pb_pts, fontsize=8)
         p = out_dir / "chart_pb_roe_freefloat.png"
         fig.savefig(p, dpi=150)
         plt.close(fig)
@@ -572,11 +615,20 @@ def build_docx(path: Path, period, metrics, vals, hl, charts, source_note: str,
     doc.add_heading("2. Хэмжээ ба ашигт ажиллагаа", level=1)
     order = sorted(metrics, key=lambda b: -(metrics[b]["assets"] or 0))
     tot = sum(metrics[b]["assets"] or 0 for b in order)
-    table(["Банк", "Огноо", "Хөрөнгө (сая ₮)", "YoY", "Эзлэх %", f"Ашиг YTD", "YoY", "ROE", "ROA"],
+    table(["Банк", "Огноо", "Хөрөнгө (сая ₮)", "YoY", "Эзлэх %", "Ашиг YTD", "YoY", "ROE", "ROA"],
           [[b, metrics[b]["date"][2:], f0(metrics[b]["assets"]), fp(metrics[b]["assets_yoy"], True),
             fp(pct(metrics[b]["assets"], tot)), f0(metrics[b]["profit_ytd"]), fp(metrics[b]["profit_ytd_yoy"], True),
             fp(metrics[b]["roe"]), fp(metrics[b]["roa"])] for b in order],
           [2.6, 1.7, 2.3, 1.4, 1.4, 2.1, 1.5, 1.4, 1.4])
+    lag_t2 = [f"{b} ({metrics[b]['date']})" for b in order if (metrics[b]["year"], metrics[b]["quarter"]) < period]
+    if lag_t2:
+        r_note = doc.add_paragraph().add_run(
+            f"Тайлбар: Эзлэх % нь банк бүрийн сүүлийн тайлангийн нийт хөрөнгийн нийлбэрт эзлэх хувь "
+            f"({', '.join(lag_t2)} өмнөх улирлын мэдээлэлтэй). Бүх 9 банк ижил огноотой цэвэр зах зээлийн "
+            f"хувийг 8-р бүлгээс харна уу."
+        )
+        r_note.italic = True
+        r_note.font.size = Pt(9)
 
     doc.add_heading("3. Активын чанар, үр ашиг, хөрвөх чадвар", level=1)
     table(["Банк", "NPL %", "Хучилт", "Зээл/Харилцах+Хадгаламж", "ӨХ/Хөрөнгө", "NIM", "Зардал/Орлого"],
@@ -613,19 +665,19 @@ def build_docx(path: Path, period, metrics, vals, hl, charts, source_note: str,
         table(["Банк", "Эзэмшигчийн тоо", "Тоо: 3 сар", "Тоо: 12 сар", "Эзлэх хувь", "н.х.: 3 сар", "н.х.: 12 сар",
                "Хувьцаа, ш", "Үнэлгээ, тэрбум ₮"],
               [[b, f0(v["over5"]["holders"]), dn(v["over5"]["holders_chg_3m"]), dn(v["over5"]["holders_chg_12m"]),
-                f"{v['over5']['pct']:.2%}", pp(v["over5"]["pct_chg_3m"]), pp(v["over5"]["pct_chg_12m"]),
-                f0(v["over5"]["shares"]), f0((v.get("dom_mcap") or 0) / 1000) if v.get("dom_mcap") else "—"] for b, v in ov],
+                fp2(v["over5"].get("pct")), pp(v["over5"].get("pct_chg_3m")), pp(v["over5"].get("pct_chg_12m")),
+                f0(v["over5"].get("shares")), f0((v.get("dom_mcap") or 0) / 1000) if v.get("dom_mcap") else "—"] for b, v in ov],
               [2.4, 1.7, 1.5, 1.5, 1.7, 1.6, 1.6, 2.6, 2.0])
         un = [(b, v) for b, v in sorted(vals.items(), key=lambda t: -((t[1].get("under5") or {}).get("holders") or 0))
               if v.get("under5")]
         doc.add_heading("5%-иас ДООШ эзэмшигчид (олон нийт, чөлөөт эргэлт)", level=2)
         table(["Банк", "Эзэмшигчийн тоо", "3 сар", "12 сар", "Эзлэх хувь", "н.х.: 12 сар", "Хувьцаа, ш",
                "Нэг эзэмшигчид, ш", "Үнэлгээ, тэрбум ₮"],
-              [[b, f0(v["under5"]["holders"]), fp(v["under5"]["holders_3m"], True), fp(v["under5"]["holders_12m"], True),
-                f"{v['under5']['pct']:.2%}", pp(v["under5"]["pct_chg_12m"]), f0(v["under5"]["shares"]),
-                f0(v["under5"]["avg_shares"]), f0((v.get("ff_mcap") or 0) / 1000) if v.get("ff_mcap") else "—"] for b, v in un],
+              [[b, f0(v["under5"].get("holders")), fp(v["under5"].get("holders_3m"), True), fp(v["under5"].get("holders_12m"), True),
+                fp2(v["under5"].get("pct")), pp(v["under5"].get("pct_chg_12m")), f0(v["under5"].get("shares")),
+                f0(v["under5"].get("avg_shares")), f0((v.get("ff_mcap") or 0) / 1000) if v.get("ff_mcap") else "—"] for b, v in un],
               [2.4, 1.7, 1.4, 1.4, 1.6, 1.6, 2.4, 1.9, 2.0])
-        rr = [[b, f"{v['dom_pct']:.1%}", fp(v["ff_pct"]), f"{v['pb']:.2f}x" if v.get("pb") else "—", fp(metrics[b]["roe"])]
+        rr = [[b, fp(v.get("dom_pct")), fp(v.get("ff_pct")), f"{v['pb']:.2f}x" if v.get("pb") else "—", fp(metrics[b]["roe"])]
               for b, v in ov]
         doc.add_heading("Эзэмшлийн бүтэц ба үнэлгээ", level=2)
         table(["Банк", "5%-иас дээш", "5%-иас доош", "P/B", "ROE"], rr, [3.2, 3.2, 3.2, 3.2, 3.2])
@@ -645,12 +697,12 @@ def build_docx(path: Path, period, metrics, vals, hl, charts, source_note: str,
         m = metrics[b]
         doc.add_heading(b, level=2)
         yy, qq = m["year"], m["quarter"]
-        txt = (f"{b}-ны нийт хөрөнгө {m['date']}-ны байдлаар {f0(m['assets'])} сая ₮ "
+        txt = (f"{mn_genitive(b)} нийт хөрөнгө {m['date']}-ны байдлаар {f0(m['assets'])} сая ₮ "
                f"(өмнөх оны мөн үеэс {fp(m['assets_yoy'], True)}, өмнөх улирлаас {fp(m['assets_qoq'], True)}). "
                f"Цэвэр зээл {f0(m['loans_net'])} сая ₮ ({fp(m['loans_yoy'], True)} YoY), харилцах ба хадгаламж "
                f"{f0(m['deposits'])} сая ₮ ({fp(m['deposits_yoy'], True)} YoY).")
         doc.add_paragraph(txt)
-        txt = (f"{yy} оны {PERIOD_MN[qq]}-ийн цэвэр ашиг {f0(m['profit_ytd'])} сая ₮ "
+        txt = (f"{yy} оны {PERIOD_MN_GEN[qq]} цэвэр ашиг {f0(m['profit_ytd'])} сая ₮ "
                f"(өмнөх оны мөн үеэс {fp(m['profit_ytd_yoy'], True)}); зөвхөн энэ улирлын ашиг {f0(m['profit_q'])} сая ₮ "
                f"(өмнөх улиралд {f0(m['profit_q_prev'])}). ROE {fp(m['roe'])}, ROA {fp(m['roa'])}, NIM {fp(m['nim'])}.")
         doc.add_paragraph(txt)
@@ -666,9 +718,9 @@ def build_docx(path: Path, period, metrics, vals, hl, charts, source_note: str,
                  f"P/E {v['pe'] if v['pe'] else '—'}x, P/B {v['pb'] if v['pb'] else '—'}x.")
             if v.get("over5") and v.get("under5"):
                 o_, u_ = v["over5"], v["under5"]
-                t += (f" Хувьцаа эзэмшигчид ({v['own_as_of']}): 5%-иас ДЭЭШ {o_['holders']:.0f} эзэмшигч нийт "
-                      f"{o_['pct']:.1%}-ийг; 5%-иас ДООШ {f0(u_['holders'])} эзэмшигч {u_['pct']:.1%}-ийг эзэмшиж байна "
-                      f"(тоо нь 3 сард {fp(u_['holders_3m'], True)}, 12 сард {fp(u_['holders_12m'], True)}).")
+                t += (f" Хувьцаа эзэмшигчид ({v['own_as_of']}): 5%-иас ДЭЭШ {f0(o_.get('holders'))} эзэмшигч нийт "
+                      f"{fp(o_.get('pct'))}-ийг; 5%-иас ДООШ {f0(u_.get('holders'))} эзэмшигч {fp(u_.get('pct'))}-ийг эзэмшиж байна "
+                      f"(тоо нь 3 сард {fp(u_.get('holders_3m'), True)}, 12 сард {fp(u_.get('holders_12m'), True)}).")
             doc.add_paragraph(t)
 
     nxt = sec + 1
@@ -715,8 +767,8 @@ def telegram_text(period, metrics, vals, hl) -> str:
         lines.append(f"<b>{b}</b> ({m['date'][2:]}): ашиг {f0(m['profit_ytd'])} ({fp(m['profit_ytd_yoy'], True)}), "
                      f"ROE {fp(m['roe'])}, NPL {fp(m['npl_ratio'])}"
                      + (f", P/E {v['pe']}x, P/B {v['pb']}x" if v.get("pe") else "")
-                     + (f", 5%+ : {v['over5']['holders']:.0f} эзэмшигч {v['over5']['pct']:.1%}, 5%- : "
-                        f"{f0(v['under5']['holders'])} эзэмшигч {v['under5']['pct']:.1%} ({fp(v['under5']['holders_3m'], True)} 3с)"
+                     + (f", 5%+ : {f0(v['over5'].get('holders'))} эзэмшигч {fp(v['over5'].get('pct'))}, 5%- : "
+                        f"{f0(v['under5'].get('holders'))} эзэмшигч {fp(v['under5'].get('pct'))} ({fp(v['under5'].get('holders_3m'), True)} 3с)"
                         if v.get("over5") and v.get("under5") else ""))
     return "\n".join(lines)
 
@@ -729,7 +781,12 @@ def run(workbook: str, out_root: str = "analysis", prices_path: str | None = Non
         status_lines: list[str] | None = None) -> dict:
     """ownership: None бол ownership_source.load()-оор GitHub-аас татна; {} бол алгасна."""
     wb = load_workbook(workbook, data_only=True)
-    data = {b: BankData(wb, b) for b in BANKS if f"{b} баланс" in wb.sheetnames}
+    try:
+        data = {b: BankData(wb, b) for b in BANKS if f"{b} баланс" in wb.sheetnames}
+        import advanced_ratios as ar
+        ar.attach_extra(wb, data)
+    finally:
+        wb.close()
     metrics = {}
     for b, bd in data.items():
         k = bd.latest()
@@ -769,7 +826,6 @@ def run(workbook: str, out_root: str = "analysis", prices_path: str | None = Non
 
     # Нэмэлт харьцаа үзүүлэлт + графикууд (advanced_ratios.py)
     import advanced_ratios as ar
-    ar.attach_extra(wb, data)
     aparams = {**ar.DEFAULTS, **{k: v for k, v in (adv_params or {}).items() if v is not None}}
     adv = {b: ar.compute_advanced(data[b], (m["year"], m["quarter"]), m, aparams) for b, m in metrics.items()}
     jpb = ar.justified_pb(adv, vals, metrics, aparams)
@@ -829,7 +885,7 @@ def run(workbook: str, out_root: str = "analysis", prices_path: str | None = Non
                                  "holders_over5": (v.get("over5") or {}).get("holders"), "pct_over5": v.get("dom_pct"),
                                  "holders_under5": (v.get("under5") or {}).get("holders"), "pct_under5": v["ff_pct"],
                                  "ownership_as_of": v["own_as_of"]})
-        Path(fundamentals_path).write_text(json.dumps(new_f, ensure_ascii=False, indent=2), encoding="utf-8")
+        _atomic_write_text(Path(fundamentals_path), json.dumps(new_f, ensure_ascii=False, indent=2))
 
     print(f"✓ Шинжилгээ: {out_dir}  ({len(metrics)} банк, үндсэн хугацаа {qlabel(y, q)})")
     return {"period": period, "out_dir": out_dir, "metrics": metrics, "valuation": vals,
@@ -850,11 +906,7 @@ if __name__ == "__main__":
     ap.add_argument("--growth", type=float, default=None, help="урт хугацааны өсөлт g (жиш. 0.06)")
     ap.add_argument("--lgd", type=float, default=None, help="стресс тестийн алдагдлын хувь (жиш. 0.5)")
     a = ap.parse_args()
-    own, note = None, ""
-    if a.no_ownership:
-        own = {}
-    elif a.ownership_file:
-        import ownership_source
-        own, note = ownership_source.load(file=a.ownership_file)
-    run(a.workbook, a.out, a.prices, a.fundamentals, ownership=own, ownership_note=note,
+    own = {} if a.no_ownership else None
+    run(a.workbook, a.out, a.prices, a.fundamentals, ownership=own,
+        ownership_file=None if a.no_ownership else a.ownership_file,
         adv_params={"coe": a.coe, "growth": a.growth, "lgd": a.lgd})
