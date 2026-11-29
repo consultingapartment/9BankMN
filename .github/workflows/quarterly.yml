@@ -1,7 +1,7 @@
 name: Quarterly bank reports (auto-ingest + analysis)
 
-# Өдөр бүр open.mse.mn-ийг шалгана. Шинэ (эсвэл солигдсон аудитын) тайлан
-# байхгүй бол ~1 минутад дуусна, юу ч commit хийхгүй.
+# Өдөр бүр 9 банкны эх сурвалжуудыг (open.mse.mn + Капитрон, Ариг, Богд, Транс) шалгана.
+# Шинэ (эсвэл солигдсон аудитын) тайлан байхгүй бол ~1 минутад дуусна, юу ч commit хийхгүй.
 on:
   schedule:
     - cron: '17 1 * * *'        # 09:17 УБ цаг (UTC+8) өдөр бүр
@@ -30,12 +30,14 @@ env:
 jobs:
   quarterly:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+          cache: 'pip'
 
       - name: Install Python deps
         run: pip install -r requirements.txt
@@ -66,7 +68,7 @@ jobs:
         run: python3 scripts/build_site.py
 
       - name: Commit and push
-        if: always() && (steps.detect.outputs.new == 'true' || inputs.force_analysis)
+        if: (success() || steps.run.outcome == 'failure') && (steps.detect.outputs.new == 'true' || inputs.force_analysis)
         run: |
           git config user.name "bank-report-bot"
           git config user.email "actions@users.noreply.github.com"
@@ -74,5 +76,8 @@ jobs:
           git add -f docs/*_CANDIDATE.xlsx 2>/dev/null || true
           git diff --cached --quiet && exit 0
           git commit -m "Quarterly reports: $(date -u +'%Y-%m-%d %H:%M UTC')"
-          git pull --rebase --autostash
-          git push
+          for i in 1 2 3; do
+            git pull --rebase --autostash && git push && exit 0
+            sleep 5
+          done
+          exit 1
