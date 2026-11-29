@@ -575,22 +575,38 @@ function renderFundTable(){
   document.getElementById('fundTitle').textContent =
     `5 банкны суурь үнэлгээ ба эзэмшлийн харьцуулалт (${latestFundDate} санхүү, ${latestPriceDate} ханш)`;
 
+  function lynchSpan(v){
+    if(v == null || Number.isNaN(v)) return '—';
+    const col = v < 1.0 ? 'var(--up)' : (v <= 1.5 ? 'var(--gold)' : 'var(--down)');
+    return `<b style="color:${col}">${v.toFixed(2)}</b>`;
+  }
+
   const rows = BANKS.map(b=>{
     const f = FUND[b] || {};
     const pArr = PRICE[b] && PRICE[b].close;
     const last = pArr && pArr.length ? pArr[pArr.length-1] : null;
-    const pe = (last!=null && f.eps>0) ? (last/f.eps).toFixed(2)+'x' : '—';
+    const peNum = (last!=null && f.eps>0) ? (last/f.eps) : null;
+    const pe = peNum!=null ? peNum.toFixed(2)+'x' : '—';
     const pb = (last!=null && f.bvps>0) ? (last/f.bvps).toFixed(2)+'x' : '—';
+    const divY = (last!=null && last>0 && f.eps>0 && f.payout_ratio!=null)
+      ? (f.eps * f.payout_ratio / last) : (f.div_yield!=null ? f.div_yield : null);
+    const gYoy = f.profit_yoy;
+    const gSust = f.sustainable_growth;
+    const pegNum = (peNum!=null && gYoy!=null && gYoy>0) ? (peNum / (gYoy * 100)) : null;
+    const pegyNum = (peNum!=null && gYoy!=null && gYoy>0 && divY!=null && (gYoy + divY)>0)
+      ? (peNum / ((gYoy + divY) * 100)) : null;
+    const pegySustNum = (peNum!=null && gSust!=null && gSust>0 && divY!=null && (gSust + divY)>0)
+      ? (peNum / ((gSust + divY) * 100)) : null;
     const ff = f.free_float!=null ? fmtPct(f.free_float, 2) : '—';
     const holders = (f.holders_over5!=null || f.holders_under5!=null)
       ? `${fmt0(f.holders_over5)} / ${fmt0(f.holders_under5)}` : '—';
     return `<tr data-bank="${b}"><td>${b}</td><td>${fmt0(last)}₮</td><td>${fmt(f.eps,1)}₮</td><td>${fmt(f.bvps,1)}₮</td>
-      <td>${pe}</td><td>${pb}</td><td>${fmt0(f.ttm_profit)} сая₮</td><td>${fmt0(f.equity)} сая₮</td>
+      <td>${pe}</td><td>${pb}</td><td>${fmtPct(divY,1)}</td><td>${lynchSpan(pegNum)}</td><td>${lynchSpan(pegyNum)}</td><td>${lynchSpan(pegySustNum)}</td>
       <td>${ff}</td><td>${holders}</td></tr>`;
   }).join('');
 
   document.getElementById('fundTable').innerHTML = `
-    <thead><tr><th>Банк</th><th>Ханш</th><th>EPS (TTM)</th><th>BVPS</th><th>P/E</th><th>P/B</th><th>TTM цэвэр ашиг</th><th>Өөрийн хөрөнгө</th><th>Чөлөөт эргэлт</th><th>Эзэмшигч (5%+ / 5%-)</th></tr></thead>
+    <thead><tr><th>Банк</th><th>Ханш</th><th>EPS (TTM)</th><th>BVPS</th><th>P/E</th><th>P/B</th><th>Ногдол өгөөж*</th><th>PEG (YoY)</th><th>PEGY (YoY)</th><th>PEGY (тогт. g)</th><th>Чөлөөт эргэлт</th><th>Эзэмшигч (5%+ / 5%-)</th></tr></thead>
     <tbody>${rows}</tbody>`;
 
   document.querySelectorAll('#fundTable tbody tr').forEach(tr=>{
@@ -598,8 +614,9 @@ function renderFundTable(){
   });
 
   document.getElementById('fundNote').textContent =
-    `Тайлбар: EPS = сүүлийн 4 улирлын (TTM) цэвэр ашиг / гаргасан хувьцаа; BVPS = өөрийн хөрөнгө / гаргасан хувьцаа; `
-    + (latestOwnDate ? `Чөлөөт эргэлт (5%-иас доош) ба эзэмшигчдийн тоо: ҮЦТХТ төвлөрлийн судалгаа (${latestOwnDate}). ` : '')
+    `Тайлбар: Питер Линчийн үнэлгээ — PEG = P/E ÷ (YoY ашгийн өсөлт %), PEGY = P/E ÷ (өсөлт % + ногдол өгөөж %); <1.0 (ногоон) = сонирхолтой, >1.5 (улаан) = харьцангуй үнэтэй. `
+    + `* Ногдол өгөөж = EPS(TTM) × тараах хувь ÷ ханш (тараах хувь workbook-ийн 'Гүйцэх — ногдол ашиг' хуудаснаас); тогт. g = ROE × (1 − тараах хувь). `
+    + (latestOwnDate ? `Эзэмшил: ҮЦТХТ (${latestOwnDate}). ` : '')
     + `Мөр дээр дарж тухайн банкны графикийг харна уу.`;
 }
 
