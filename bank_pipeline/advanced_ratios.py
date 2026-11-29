@@ -92,7 +92,9 @@ def compute_advanced(bd: ba.BankData, k, m: dict, p: dict) -> dict:
     avgA, avgE = _avg(A, bd.b(ystart, "assets")), _avg(E, bd.b(ystart, "equity"))
 
     nii = bd.ytd(k, "nii")
-    ninc, nexp = bd.ytd(k, "nonint_income"), bd.ytd(k, "nonint_expense")
+    ninc = bd.ytd(k, "nonint_income")
+    nexp_raw = bd.ytd(k, "nonint_expense")
+    nexp = abs(nexp_raw) if nexp_raw is not None else None
     pexp, pbt, np_ = bd.ytd(k, "provision_exp"), bd.ytd(k, "pbt"), bd.ytd(k, "net_profit")
     tax = pbt - np_ if None not in (pbt, np_) else None
 
@@ -123,7 +125,9 @@ def compute_advanced(bd: ba.BankData, k, m: dict, p: dict) -> dict:
 
     # Jaws: YTD орлого ба зардлын жилийн өсөлтийн зөрүү
     rev, rev_ly = (None if None in (nii, ninc) else nii + ninc), None
-    nii_ly, ninc_ly, nexp_ly = bd.ytd((y - 1, q), "nii"), bd.ytd((y - 1, q), "nonint_income"), bd.ytd((y - 1, q), "nonint_expense")
+    nii_ly, ninc_ly = bd.ytd((y - 1, q), "nii"), bd.ytd((y - 1, q), "nonint_income")
+    nexp_ly_raw = bd.ytd((y - 1, q), "nonint_expense")
+    nexp_ly = abs(nexp_ly_raw) if nexp_ly_raw is not None else None
     if None not in (nii_ly, ninc_ly):
         rev_ly = nii_ly + ninc_ly
     jaws = (ba.growth(rev, rev_ly) - ba.growth(nexp, nexp_ly)) if None not in (
@@ -262,26 +266,59 @@ def _save(fig, path, note=None):
     return path
 
 
-def _label_points(ax, pts, fontsize=8):
-    """Тархалтын цэгүүдийн нэрийг давхцуулахгүй байрлуулна: цэг бүрт хэд хэдэн
-    байрлал туршиж, өмнө тавьсан шошготой (пикселийн ойролцоо хайрцгаар) давхцахгүйг сонгоно."""
+def _label_points(ax, pts, fontsize=8, avoid_boxes=None):
+    """Тархалтын цэгүүдийн нэрийг давхцуулахгүй, тэнхлэгийн хүрээ дотор багтааж байрлуулна:
+    цэг бүрт 18 байрлал туршиж, өмнө тавьсан шошго болон цэгийн дүрстэй хамгийн бага
+    давхцалтай, хүрээнд багтах байрлалыг сонгоно."""
+    if not pts:
+        return
     fig = ax.figure
     fig.canvas.draw()
-    placed = []
-    cands = [(6, 4, "left"), (6, -12, "left"), (-6, 4, "right"), (-6, -12, "right"),
-             (6, 14, "left"), (6, -22, "left"), (-6, 14, "right"), (-6, -22, "right"), (0, 24, "center")]
+    bbox = ax.get_window_extent()
     k = fig.dpi / 72.0                      # пункт → дэлгэцийн пиксель
-    cw, ch = fontsize * .62 * k, fontsize * 1.3 * k
+    cw, ch = fontsize * .64 * k, fontsize * 1.45 * k
+    pad = 3.0 * k
+    placed = list(avoid_boxes or [])
+    dot_boxes = []
+    for _n, x, y in pts:
+        px, py = ax.transData.transform((x, y))
+        dot_boxes.append((px - 5 * k, py - 5 * k, px + 5 * k, py + 5 * k))
+
+    cands = [
+        (7, 5, "left"), (7, -13, "left"), (-7, 5, "right"), (-7, -13, "right"),
+        (0, 11, "center"), (0, -17, "center"),
+        (10, 16, "left"), (10, -24, "left"), (-10, 16, "right"), (-10, -24, "right"),
+        (18, 6, "left"), (-18, 6, "right"), (18, -14, "left"), (-18, -14, "right"),
+        (0, 25, "center"), (0, -29, "center"), (24, 18, "left"), (-24, -24, "right"),
+    ]
+
+    def _overlap_area(a, b):
+        ox = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+        oy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+        return ox * oy
+
     for name, x, y in sorted(pts, key=lambda t: (-t[2], t[1])):
         px, py = ax.transData.transform((x, y))
-        w = len(name) * cw
-        for dx, dy, ha in cands:
+        lines = name.splitlines()
+        w = max(len(ln) for ln in lines) * cw
+        h = len(lines) * ch
+        best_choice = None
+        for idx_c, (dx, dy, ha) in enumerate(cands):
             x0 = px + dx * k - (w if ha == "right" else w / 2 if ha == "center" else 0)
-            box = (x0, py + dy * k, x0 + w, py + dy * k + ch)
-            if not any(not (box[2] < b[0] or box[0] > b[2] or box[3] < b[1] or box[1] > b[3]) for b in placed):
+            y0 = py + dy * k
+            box = (x0 - pad, y0 - pad, x0 + w + pad, y0 + h + pad)
+            oob = (max(0.0, bbox.x0 + 2 - box[0]) + max(0.0, box[2] - (bbox.x1 - 2)) +
+                   max(0.0, bbox.y0 + 2 - box[1]) + max(0.0, box[3] - (bbox.y1 - 2)))
+            lbl_ov = sum(_overlap_area(box, b) for b in placed)
+            dot_ov = sum(_overlap_area(box, db) for db in dot_boxes)
+            score = (1 if lbl_ov > 0 else 0, 1 if oob > 0 else 0, lbl_ov + oob * 50 + dot_ov * 0.4, idx_c)
+            if best_choice is None or score < best_choice[0]:
+                best_choice = (score, dx, dy, ha, box)
+            if lbl_ov == 0 and oob == 0 and dot_ov == 0:
                 break
+        _, dx, dy, ha, box = best_choice
         placed.append(box)
-        moved = (dx, dy) != (6, 4)
+        moved = (dx, dy) != (7, 5)
         ax.annotate(name, (x, y), xytext=(dx, dy), textcoords="offset points", ha=ha, fontsize=fontsize, color=INK2,
                     arrowprops={"arrowstyle": "-", "color": MUTED, "lw": .6, "shrinkA": 0, "shrinkB": 4} if moved else None)
 
@@ -306,9 +343,9 @@ def _hbars(ax, labels, series: list[tuple[str, list, str]], fmt="{:.1%}", ref=No
     ax.set_xlim(0, xmax * 1.18)
     ax.grid(axis="y", visible=False)
     if ref is not None:
-        ax.axvline(ref, color=CRITICAL, lw=1, ls="--")
+        ax.axvline(ref, color=CRITICAL, lw=1, ls="--", zorder=2)
         if ref_label:
-            ax.text(ref, len(labels) - .45, " " + ref_label, color=CRITICAL, fontsize=7.5, ha="left", va="bottom")
+            ax.text(ref, -0.52, " " + ref_label, color=CRITICAL, fontsize=7.5, ha="left", va="bottom")
 
 
 def make_advanced_charts(data, metrics, adv, jpb, hhi, out_dir: Path, p: dict) -> list[Path]:
@@ -330,7 +367,7 @@ def make_advanced_charts(data, metrics, adv, jpb, hhi, out_dir: Path, p: dict) -
            ref=p["texas_alert"], ref_label=f"{p['texas_alert']:.0%}")
     a2.set_title("Texas = NPL / (ӨХ + эрсдэлийн сан)")
     _pctfmt(a2)
-    fig.subplots_adjust(left=.15, right=.98, top=.9, bottom=.17)
+    fig.subplots_adjust(left=.17, right=.97, top=.88, bottom=.19)
     paths.append(_save(fig, out_dir / "adv_credit_risk.png",
                        "'—' = хуудсанд хугацаа хэтэрсэн зээлийн мөр алга. Хаалтанд — өөр огнооны тайлан."))
 
@@ -455,9 +492,15 @@ def make_advanced_charts(data, metrics, adv, jpb, hhi, out_dir: Path, p: dict) -
     ax.set_xlabel("Нийт хөрөнгийн жилийн өсөлт")
     ax.set_ylabel("Дотоод капитал үүсгэлт (ROE, ногдол ашиггүй гэж)")
     ax.set_title("Өсөлтийн тогтвортой байдал")
-    ax.margins(.12)
+    ax.margins(x=.16, y=.18)
     fig.tight_layout()
-    _label_points(ax, pts)
+    fig.canvas.draw()
+    bb = ax.get_window_extent()
+    corner_avoid = [
+        (bb.x0, bb.y1 - 40 * fig.dpi / 72.0, bb.x0 + 185 * fig.dpi / 72.0, bb.y1),
+        (bb.x1 - 210 * fig.dpi / 72.0, bb.y0, bb.x1, bb.y0 + 40 * fig.dpi / 72.0),
+    ]
+    _label_points(ax, pts, avoid_boxes=corner_avoid)
     paths.append(_save(fig, out_dir / "adv_capital_growth.png"))
 
     # 8. Үндэслэлтэй P/B
@@ -478,17 +521,29 @@ def make_advanced_charts(data, metrics, adv, jpb, hhi, out_dir: Path, p: dict) -
     if len(rows) >= 2:
         fig, ax = plt.subplots(figsize=(8, 4))
         xs = [r["period"] for r in rows]
+        ends = []
         for (name, key), color in zip((("Хөрөнгө", "assets"), ("Зээл", "loans"), ("Харилцах+хадгаламж", "deposits")), SERIES):
             ys = [r[key] for r in rows]
             ax.plot(xs, ys, color=color, lw=2, marker="o", ms=4, label=name)
-            ax.annotate(f"{ys[-1]:,.0f}", (len(xs) - 1, ys[-1]), xytext=(6, 0), textcoords="offset points",
-                        fontsize=7.5, color=INK2, va="center")
+            if ys and ys[-1] is not None:
+                ends.append((name, len(xs) - 1, ys[-1], color))
         ax.axhline(1800, color=MUTED, lw=.8, ls="--")
         ax.text(0, 1800, " 1,800 — өндөр төвлөрлийн уламжлалт босго", fontsize=7.5, color=MUTED, va="bottom")
         ax.set_title("Салбарын төвлөрөл (HHI, 9 банк бүгд тайлантай улирлууд)")
-        ax.legend(loc="upper center", bbox_to_anchor=(.5, -.2), ncol=3)
+        ax.legend(loc="upper center", bbox_to_anchor=(.5, -.22), ncol=3)
         ax.tick_params(axis="x", rotation=45)
+        ax.set_xlim(-0.3, len(xs) - 0.15)
+        ax.margins(y=.14)
         fig.tight_layout()
+        fig.canvas.draw()
+        k_pt = fig.dpi / 72.0
+        pts_e = sorted(((x_, y_, c_, ax.transData.transform((x_, y_))[1]) for _, x_, y_, c_ in ends), key=lambda t: t[3])
+        placed_y = []
+        for x_, y_, c_, py in pts_e:
+            ty = py if not placed_y else max(py, placed_y[-1] + 12 * k_pt)
+            placed_y.append(ty)
+            ax.annotate(f"{y_:,.0f}", (x_, y_), xytext=(6, (ty - py) / k_pt), textcoords="offset points",
+                        fontsize=7.5, color=c_, fontweight="bold", va="center")
         paths.append(_save(fig, out_dir / "adv_sector_hhi.png"))
 
     # 10–11. Чиг хандлага — банк бүр тусдаа самбар (small multiples), салбарын медиан саарал
@@ -513,8 +568,9 @@ def make_advanced_charts(data, metrics, adv, jpb, hhi, out_dir: Path, p: dict) -
             ax.plot(range(len(periods)), [med[pp] for pp in periods], color=NEUTRAL, lw=1.5, label="Салбарын медиан")
             ax.plot(xs_, ys_, color=SERIES[0], lw=2, marker="o", ms=3, label=b)
             if ys_:
-                ax.annotate(f"{ys_[-1]:.1%}", (xs_[-1], ys_[-1]), xytext=(4, 4), textcoords="offset points",
+                ax.annotate(f"{ys_[-1]:.1%}", (xs_[-1], ys_[-1]), xytext=(4, 2), textcoords="offset points",
                             fontsize=7.5, color=INK2)
+                ax.margins(x=.14, y=.18)
             ax.set_title(b, fontsize=9.5)
             ax.set_xticks([0, len(periods) - 1])
             ax.set_xticklabels([periods[0], periods[-1]], fontsize=7.5)

@@ -71,7 +71,9 @@ def bank_block(bd: ba.BankData, k, m: dict) -> dict:
     def yt(key, kk=k):
         return bd.ytd(kk, key)
 
-    nii, ninc, nexp, pexp = yt("nii"), yt("nonint_income"), yt("nonint_expense"), yt("provision_exp")
+    nii, ninc, pexp = yt("nii"), yt("nonint_income"), yt("provision_exp")
+    nexp_raw = yt("nonint_expense")
+    nexp = abs(nexp_raw) if nexp_raw is not None else None
     ii, ie, pbt, np_ = yt("int_income"), yt("int_expense"), yt("pbt"), yt("net_profit")
 
     def iea(kk):
@@ -104,14 +106,15 @@ def bank_block(bd: ba.BankData, k, m: dict) -> dict:
     return {
         # A. өсөлт
         "g_assets": m["assets_yoy"], "g_loans": m["loans_yoy"], "g_deposits": m["deposits_yoy"],
-        "g_equity": _g(E, b(ly, "equity")), "g_nii": _g(nii, yt("nii", ly)), "g_opex": _g(nexp, yt("nonint_expense", ly)),
+        "g_equity": _g(E, b(ly, "equity")), "g_nii": _g(nii, yt("nii", ly)),
+        "g_opex": _g(nexp, abs(yt("nonint_expense", ly)) if yt("nonint_expense", ly) is not None else None),
         "g_profit": m["profit_ytd_yoy"], "g_int_income": _g(ii, yt("int_income", ly)),
         "q_assets": m["assets_qoq"], "q_loans": _g(loans, b(pq, "loans_net")), "q_deposits": _g(dep, bd.deposits(pq)),
         "cagr2_assets": ((A / a2) ** .5 - 1) if A and a2 else None,
         # B. бүтэц
         "mix_cash": _sd(cash, A), "mix_placements": _sd(plc, A), "mix_investments": _sd(inv, A),
         "mix_loans": _sd(loans, A), "mix_other": _sd(other_assets, A),
-        "deposits_assets": _sd(dep, A), "nonint_share": _sd(ninc, (nii or 0) + (ninc or 0)) if None not in (nii, ninc) else None,
+        "deposits_assets": _sd(dep, A), "nonint_share": _sd(ninc, nii + ninc) if None not in (nii, ninc) and (nii + ninc) > 0 else None,
         # C. өгөөж, өртөг
         "asset_yield": _sd(ii * ann, avg_iea) if ii is not None else None,
         "funding_cost": _sd(ie * ann, avg_ibl) if ie is not None else None,
@@ -160,7 +163,7 @@ def market_share(data: dict) -> dict:
 def stock_stats(prices: dict, vals: dict, ownership: dict) -> dict:
     out = {}
     for b, p in prices.items():
-        if b not in vals:
+        if b not in vals or not p.get("date"):
             continue
         d = [date.fromisoformat(x) for x in p["date"]]
         c, vol = p["close"], p.get("volume") or [0] * len(c)
@@ -303,7 +306,7 @@ def highlights(ext: dict, metrics: dict) -> list[str]:
                  f"хамгийн нарийн {lo[0]} ({lo[1]:.1%}).")
     sc = ext["score"]
     order = sorted(sc, key=lambda b: sc[b]["overall"])
-    if order:
+    if len(order) >= 3:
         L.append(f"Нэгдсэн скоркард (11 үзүүлэлт): 1-р {order[0]} ({sc[order[0]]['score']:.0f} оноо), "
                  f"2-р {order[1]}, 3-р {order[2]}; сүүлийн байр {order[-1]} ({sc[order[-1]]['score']:.0f}).")
     st = ext["stock"]
@@ -367,8 +370,9 @@ def _trend_grid(data, order, fn, title, path, pct=True):
         ax.plot(mx, [med[periods[i]] for i in mx], color=ar.NEUTRAL, lw=1.5, label="Салбарын медиан")
         ax.plot(xs_, ys_, color=ar.SERIES[0], lw=2, marker="o", ms=3, label="Банк")
         if ys_:
-            ax.annotate(f"{ys_[-1]:.1%}" if pct else f"{ys_[-1]:.2f}", (xs_[-1], ys_[-1]), xytext=(4, 4),
+            ax.annotate(f"{ys_[-1]:.1%}" if pct else f"{ys_[-1]:.2f}", (xs_[-1], ys_[-1]), xytext=(4, 2),
                         textcoords="offset points", fontsize=7.5, color=ar.INK2)
+            ax.margins(x=.14, y=.18)
         ax.set_title(b, fontsize=9.5)
         ax.set_xticks([0, len(periods) - 1])
         ax.set_xticklabels([periods[0], periods[-1]], fontsize=7.5)
@@ -707,19 +711,33 @@ def sections(ext: dict, metrics: dict, charts: dict, vals: dict) -> list[dict]:
     return S
 
 
-def _end_labels(ax, ends, fmt, log=False, min_gap_pt=11):
-    """Шугамын төгсгөлийн утгын шошгыг босоо чиглэлд давхцуулахгүй байрлуулна."""
+def _end_labels(ax, ends, fmt, log=False, min_gap_pt=12):
+    """Шугамын төгсгөлийн утгын шошгыг босоо чиглэлд давхцуулахгүй, хүрээ дотор багтааж байрлуулна."""
+    if not ends:
+        return
     fig = ax.figure
     fig.canvas.draw()
+    bbox = ax.get_window_extent()
     k = fig.dpi / 72.0
+    gap = min_gap_pt * k
     pts = sorted(((b, x, y, ax.transData.transform((ax.xaxis.convert_units(x), y))[1]) for b, x, y in ends),
                  key=lambda t: t[3])
-    placed = []
-    for b, x, y, py in pts:
-        ty = py if not placed else max(py, placed[-1] + min_gap_pt * k)
-        placed.append(ty)
-        ax.annotate(fmt.format(y), (x, y), xytext=(6, (ty - py) / k), textcoords="offset points",
-                    fontsize=7.5, color=ar.INK2, va="center")
+    ys = [t[3] for t in pts]
+    for i in range(1, len(ys)):
+        if ys[i] < ys[i - 1] + gap:
+            ys[i] = ys[i - 1] + gap
+    overflow = ys[-1] - (bbox.y1 - 6 * k)
+    if overflow > 0:
+        ys = [y_ - overflow for y_ in ys]
+        for i in range(len(ys) - 2, -1, -1):
+            if ys[i] > ys[i + 1] - gap:
+                ys[i] = ys[i + 1] - gap
+    for (b, x, y, py), ty in zip(pts, ys):
+        dy_pt = (ty - py) / k
+        moved = abs(dy_pt) > 2.5
+        ax.annotate(fmt.format(y), (x, y), xytext=(8, dy_pt), textcoords="offset points",
+                    fontsize=7.5, color=ar.INK2, va="center",
+                    arrowprops={"arrowstyle": "-", "color": ar.MUTED, "lw": .6} if moved else None)
 
 
 # ═════════════════════════ ЭЗЭМШЛИЙН ГРАФИК (5%-иас дээш / доош тусад нь) ════════
@@ -748,11 +766,14 @@ def ownership_charts(vals: dict, ownership: dict, out_dir: Path) -> list[Path]:
         for i, b in enumerate(bs):
             if v[i] <= 0:
                 continue
-            txt = f"{v[i]:.1%}" + (f" · {cnt(ownership[b]):,.0f} эзэмшигч" if cnt else "")
+            c_val = cnt(ownership[b]) if cnt else None
+            txt = f"{v[i]:.1%}" + (f" · {c_val:,.0f} эзэмшигч" if c_val is not None else "")
             if v[i] >= .25:
                 ax.text(left[i] + v[i] / 2, i, txt, ha="center", va="center", fontsize=8, color="#ffffff")
-            else:   # нарийн хэсэг — баруун талд гадна
+            elif left[i] + v[i] > .85:   # баруун талын нарийн хэсэг (чөлөөт эргэлт) — гадна талд
                 ax.text(1.01, i, txt, ha="left", va="center", fontsize=8, color=ar.INK2, transform=ax.get_yaxis_transform())
+            elif v[i] >= .08:
+                ax.text(left[i] + v[i] / 2, i, f"{v[i]:.0%}", ha="center", va="center", fontsize=7.5, color="#ffffff")
         left += v
     ax.set_yticks(y)
     ax.set_yticklabels(bs)
@@ -784,16 +805,17 @@ def ownership_charts(vals: dict, ownership: dict, out_dir: Path) -> list[Path]:
     a1.yaxis.set_major_locator(FixedLocator([1000, 2000, 5000, 10000, 20000, 50000, 100000]))
     a1.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:,.0f}"))
     a1.yaxis.set_minor_formatter(NullFormatter())
-    _end_labels(a1, ends1, "{:,.0f}", log=True)
-    _end_labels(a2, ends2, "{:.1%}")
     a1.set_title("5%-иас ДООШ эзэмшигчдийн тоо (лог тэнхлэг)")
     a2.set_title("5%-иас ДЭЭШ эзэмшигчдийн эзлэх хувь")
     ar._pctfmt(a2, "y")
     for ax in (a1, a2):
         ax.xaxis.set_major_formatter(DateFormatter("%Y/%m"))
         ax.tick_params(axis="x", rotation=30)
-        ax.margins(x=.08)
-    a1.legend(loc="upper center", bbox_to_anchor=(1.1, -.2), ncol=len(bs))
-    fig.subplots_adjust(left=.07, right=.95, top=.9, bottom=.25)
+        ax.margins(x=.14, y=.12)
+    handles, labels = a1.get_legend_handles_labels()
+    fig.legend(handles, labels, loc="lower center", bbox_to_anchor=(0.5, 0.02), ncol=len(bs), frameon=False, fontsize=8.5)
+    fig.subplots_adjust(left=.07, right=.94, top=.90, bottom=.26, wspace=.32)
+    _end_labels(a1, ends1, "{:,.0f}", log=True, min_gap_pt=13)
+    _end_labels(a2, ends2, "{:.1%}", min_gap_pt=13)
     paths.append(ar._save(fig, out_dir / "own_history.png"))
     return paths
