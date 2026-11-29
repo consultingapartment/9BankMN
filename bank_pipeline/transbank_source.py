@@ -5,20 +5,19 @@ transbank_source.py — Транс банкны улирлын санхүүги�
 
 Сайт Next.js тул тайлангийн жагсаалт нь хуудасны JSON (pageProps)-д байдаг:
     https://transbank.mn/_next/data/<buildId>/mn/about-us/financial-information/quarterly-financial-statements.json
-<buildId> (жиш. BzpLK5GdUFXH15MmVUYUp) сайт шинэчлэгдэх БҮРТ өөрчлөгддөг тул
-кодонд хатуу бичихгүй. Оронд нь:
+<buildId> сайт шинэчлэгдэх БҮРТ өөрчлөгддөг тул кодонд хатуу бичихгүй:
     1. HTML хуудсыг татаж <script id="__NEXT_DATA__">-аас pageProps-ийг шууд авна
        (тэнд buildId ч бас бий);
-    2. HTML-д pageProps хоосон бол buildId-аар _next/data JSON-ийг татна;
-    3. Аль нь ч болохгүй бол сүүлд мэдэгдэж байсан buildId-г оролдоно.
+    2. HTML-д pageProps хоосон эсвэл файлгүй бол шинэ buildId-аар _next/data JSON татна;
+    3. Аль нь ч болохгүй бол сүүлд мэдэгдэж байсан buildId-г нөөц болгон оролдоно.
 
-pageProps-ийн бүтцийг урьдчилан мэдэхгүй тул (CMS-ээс хамаарна) JSON-ийг бүхэлд нь
-рекурсиваар гүйж, .pdf/.xlsx/.xls файл бүрийг ОЙРЫН эцэг объектын текстээр (гарчиг,
-он, улирал талбар) нь улирлыг тодорхойлно.
+pageProps-ийн бүтцээс үл хамааран JSON-ийг рекурсиваар гүйж, .pdf/.xlsx/.xls
+файл бүрийг файлын нэр, бүтэцлэгдсэн талбар (year/quarter), ойрын эцэг объектын
+текстээр улирлыг тодорхойлно. Excel файл бол доторх бодит огноог шалгана.
 
     python3 transbank_source.py --list
     python3 transbank_source.py --latest --out reports
-    python3 transbank_source.py --dump-json transbank.json      # pageProps-ийг хадгалах
+    python3 transbank_source.py --dump-json transbank.json
     python3 transbank_source.py --from-json transbank.json --list
 """
 from __future__ import annotations
@@ -26,6 +25,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -47,22 +47,26 @@ HEADERS = {
     "accept-language": "mn,en-US;q=0.9,en;q=0.8",
     "referer": f"{SITE}/{PATH}",
     "user-agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                   "(KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36"),
+                   "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"),
 }
 FILE_EXT_RE = re.compile(r"\.(pdf|xlsx|xls)(?:$|[?#])", re.I)
 NEXT_DATA_RE = re.compile(r'<script[^>]+id=["\']__NEXT_DATA__["\'][^>]*>(.*?)</script>', re.S)
 
 
 def http_get(url: str, timeout: int = 60, extra: dict | None = None):
-    r = bot._SESSION.get(url, headers={**HEADERS, **(extra or {})}, timeout=timeout)
+    """bot.safe_get ашиглан Retry + SSLError нөөцтэй татна."""
+    r = bot.safe_get(url, headers={**HEADERS, **(extra or {})}, timeout=timeout)
     r.raise_for_status()
     return r
 
 
 # ── pageProps авах ────────────────────────────────────────────────────────
 def fetch_page_props() -> tuple[dict, str | None]:
-    """(pageProps, buildId)."""
+    """(pageProps, buildId). HTML __NEXT_DATA__ эсвэл _next/data JSON-оос файлтай
+    pageProps-ийг авна."""
     build_id, last_err = None, None
+    fallback_props: tuple[dict, str | None] | None = None
+
     for url in PAGES:
         try:
             html_text = http_get(url).text
@@ -72,12 +76,23 @@ def fetch_page_props() -> tuple[dict, str | None]:
         m = NEXT_DATA_RE.search(html_text)
         if not m:
             continue
-        nd = json.loads(m.group(1))
+        try:
+            nd = json.loads(m.group(1))
+        except ValueError as e:
+            last_err = e
+            continue
         build_id = nd.get("buildId") or build_id
         props = (nd.get("props") or {}).get("pageProps") or {}
         if props and _has_files(props):
             return props, build_id
-    for bid in [b for b in (build_id, KNOWN_BUILD_ID) if b]:
+        if props and fallback_props is None:
+            fallback_props = (props, build_id)
+
+    tried_bids: list[str] = []
+    for bid in (build_id, KNOWN_BUILD_ID):
+        if not bid or bid in tried_bids:
+            continue
+        tried_bids.append(bid)
         for loc in ("mn/", ""):
             url = f"{SITE}/_next/data/{bid}/{loc}{PATH}.json"
             try:
@@ -85,9 +100,14 @@ def fetch_page_props() -> tuple[dict, str | None]:
             except Exception as e:  # noqa: BLE001
                 last_err = e
                 continue
-            props = js.get("pageProps", js)
-            if props:
+            props = js.get("pageProps", js) if isinstance(js, dict) else {}
+            if props and _has_files(props):
                 return props, bid
+            if props and fallback_props is None:
+                fallback_props = (props, bid)
+
+    if fallback_props is not None:
+        return fallback_props
     raise RuntimeError(f"Транс банкны pageProps олдсонгүй ({last_err})")
 
 
@@ -105,18 +125,27 @@ def _scalars(d: dict) -> list[str]:
 
 
 def _explicit_period(d: dict) -> tuple[int, int] | None:
-    """{"year": 2026, "quarter": 3} / {"он": 2026, "улирал": "III"} гэх мэт талбар."""
+    """{"year": 2026, "quarter": 3} / {"он": 2026, "улирал": "III"} гэх мэт бүтэцлэгдсэн талбар.
+    "10", "12", "2026" зэрэг олон оронтой тоог 1/2-р улирал гэж андуурахгүй."""
     y = q = None
     for k, v in d.items():
-        kl = str(k).lower()
+        if isinstance(v, bool) or v is None:
+            continue
+        kl = str(k).lower().strip()
         if re.fullmatch(r"(year|он|jil|жил)", kl):
-            try:
-                y = int(str(v)[:4])
-            except ValueError:
-                pass
+            m_y = re.fullmatch(r"(20\d\d)(?:[-/.]\d{1,2}[-/.]\d{1,2}.*)?", str(v).strip())
+            if m_y:
+                y = int(m_y.group(1))
         elif re.fullmatch(r"(quarter|season|улирал|uliral|q)", kl):
             s = str(v).strip().lower()
-            q = common.ROMAN.get(s) or (int(s[0]) if s[:1].isdigit() and 1 <= int(s[0]) <= 4 else None)
+            s_clean = re.sub(r"\s*(?:улирлын|улирал)$", "", s).strip()
+            s_clean = re.sub(r"\s*(?:-?р|дугаар|дүгээр)$", "", s_clean).strip()
+            if s_clean in common.ROMAN:
+                q = common.ROMAN[s_clean]
+            else:
+                m_q = re.fullmatch(r"q?([1-4])", s_clean)
+                if m_q:
+                    q = int(m_q.group(1))
     return (y, q) if y and q and 2000 < y < 2100 else None
 
 
@@ -127,7 +156,8 @@ def _file_url(d: dict) -> str | None:
         return None
     ext = str(d.get("ext") or "").lower()
     mime = str(d.get("mime") or d.get("mimeType") or "").lower()
-    if FILE_EXT_RE.search(url) or ext in (".pdf", ".xlsx", ".xls") or "pdf" in mime or "spreadsheet" in mime or "excel" in mime:
+    if (FILE_EXT_RE.search(url) or ext in (".pdf", ".xlsx", ".xls")
+            or "pdf" in mime or "spreadsheet" in mime or "excel" in mime):
         return url
     return None
 
@@ -135,10 +165,12 @@ def _file_url(d: dict) -> str | None:
 def extract_files(props) -> list[dict]:
     """[{url, ctx:[дотроос гадагш текст түвшнүүд], explicit:(он,улирал)|None}]"""
     found: list[dict] = []
-    seen = set()
+    seen: set[str] = set()
 
     def emit(url, ctx, explicit):
         url = url.strip()
+        if not url:
+            return
         if url.startswith("//"):
             url = "https:" + url
         elif not url.startswith("http"):
@@ -166,25 +198,32 @@ def extract_files(props) -> list[dict]:
         elif isinstance(obj, list):
             for v in obj:
                 walk(v, ctx, explicit)
+
     walk(props, [], None)
     return found
 
 
 def list_reports(props: dict | None = None) -> list[dict]:
+    """Улирлыг: файлын нэр > бүтэцлэгдсэн explicit (year/quarter) > ойрын эцэг объектын текст
+    дарааллаар тодорхойлно."""
     props = props if props is not None else fetch_page_props()[0]
     out = []
     for f in extract_files(props):
         name = unquote(Path(f["url"].split("?")[0]).name)
-        period = common.detect_period(name)
+        period = common.detect_period(name) or f["explicit"]
         if not period:
             for level in f["ctx"]:                    # хамгийн ойрын эцгээс эхэлнэ
                 period = common.detect_period(level)
                 if period:
                     break
-        period = period or f["explicit"]
         title = next((lvl for lvl in f["ctx"] if lvl), name)[:120]
-        out.append({"url": f["url"], "name": name, "period": period, "title": title,
-                    "audited": bool(re.search(r"аудит|audit", " ".join(f["ctx"][:2]) + name, re.I))})
+        out.append({
+            "url": f["url"],
+            "name": name,
+            "period": period,
+            "title": title,
+            "audited": bool(re.search(r"аудит|audit", " ".join(f["ctx"][:2]) + " " + name, re.I)),
+        })
     out.sort(key=lambda r: r["period"] or (0, 0), reverse=True)
     return out
 
@@ -211,9 +250,11 @@ def candidates_for(min_period, reports_dir: Path, reports: list[dict] | None = N
     if top < min_period:
         return top, [], heading
     cands = []
+    seen_urls: set[str] = set()
     for r in dated:
-        if r["period"] != top:
+        if r["period"] != top or r["url"] in seen_urls:
             continue
+        seen_urls.add(r["url"])
         try:
             resp = http_get(r["url"])
         except Exception as e:  # noqa: BLE001
@@ -227,7 +268,9 @@ def candidates_for(min_period, reports_dir: Path, reports: list[dict] | None = N
         d.mkdir(parents=True, exist_ok=True)
         path = d / f"{TICKER}_{sha[:10]}{ext}"
         if not path.exists():
-            path.write_bytes(resp.content)
+            tmp = path.with_suffix(ext + ".tmp")
+            tmp.write_bytes(resp.content)
+            os.replace(tmp, path)
         try:
             raw = adapt_to_sheet(common.parse_file(path))
         except Exception as e:  # noqa: BLE001
@@ -236,8 +279,17 @@ def candidates_for(min_period, reports_dir: Path, reports: list[dict] | None = N
         if len(raw) < 8:
             print(f"  ⚠ Транс банк {path.name}: {len(raw)} шошго — скан PDF эсвэл тайлан биш файл байж болзошгүй")
             continue
+        actual_dates = common._excel_file_dates(path) if ext in (".xls", ".xlsx") else set()
+        dates = actual_dates or {top}
         print(f"  · {path.name}: {len(raw)} шошго ({r['name']})")
-        cands.append({"url": r["url"], "path": path, "sha": sha, "raw": raw, "dates": {top}, "audited": r["audited"]})
+        cands.append({
+            "url": r["url"],
+            "path": path,
+            "sha": sha,
+            "raw": raw,
+            "dates": dates,
+            "audited": r["audited"],
+        })
     return top, cands, heading
 
 
@@ -249,7 +301,6 @@ def main():
     ap.add_argument("--dump-json", default=None)
     ap.add_argument("--from-json", default=None)
     a = ap.parse_args()
-    props = None
     if a.from_json:
         props = json.loads(Path(a.from_json).read_text(encoding="utf-8"))
     else:
