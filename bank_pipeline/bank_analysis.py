@@ -317,10 +317,42 @@ def price_on_or_before(prices: dict, bank: str, iso: str):
     return best if best else (None, None)
 
 
-def valuation(metrics: dict, prices: dict, shares: dict, ownership: dict | None = None) -> dict:
+def read_dividend_payouts(wb) -> dict[str, float]:
+    """Workbook-ийн 'Гүйцэх — ногдол ашиг' хуудаснаас банк бүрийн ногдол ашиг тараах хувийг
+    (payout ratio, 0–1) уншина. Хуудас байхгүй бол хоосон dict буцаана (зохиож бичихгүй)."""
+    if "Гүйцэх — ногдол ашиг" not in wb.sheetnames:
+        return {}
+    ws = wb["Гүйцэх — ногдол ашиг"]
+    hdr_row = None
+    pay_col = None
+    for r in range(1, min(12, ws.max_row + 1)):
+        for c in range(2, min(10, ws.max_column + 1)):
+            if "ногдол ашиг тараах" in norm(ws.cell(r, c).value):
+                hdr_row, pay_col = r, c
+                break
+        if hdr_row is not None:
+            break
+    if hdr_row is None or pay_col is None:
+        return {}
+    out: dict[str, float] = {}
+    for r in range(hdr_row + 1, min(hdr_row + 12, ws.max_row + 1)):
+        b = ws.cell(r, 1).value
+        v = ws.cell(r, pay_col).value
+        if not b:
+            break
+        bs = str(b).strip()
+        if bs in MSE_BANKS and isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v <= 1:
+            out[bs] = float(v)
+    return out
+
+
+def valuation(metrics: dict, prices: dict, shares: dict, ownership: dict | None = None,
+              payouts: dict | None = None) -> dict:
     """ownership (ҮЦТХТ) байвал гаргасан хувьцааны тоог ТЭНДЭЭС авна (албан ёсны төвлөрсөн
-    хадгаламжийн тоо); fundamentals.json-ийнхтой зөрвөл 'shares_note'-д тэмдэглэнэ."""
+    хадгаламжийн тоо); fundamentals.json-ийнхтой зөрвөл 'shares_note'-д тэмдэглэнэ.
+    payouts (workbook-ийн 'Гүйцэх — ногдол ашиг') байвал ногдол ашгийн тооцоот өгөөжийг бодно."""
     ownership = ownership or {}
+    payouts = payouts or {}
     out = {}
     for bank in MSE_BANKS:
         m = metrics.get(bank)
@@ -339,6 +371,9 @@ def valuation(metrics: dict, prices: dict, shares: dict, ownership: dict | None 
         last_d, last_p = (prices[bank]["date"][-1], prices[bank]["close"][-1]) if prices.get(bank) else (None, None)
         qend_iso = m["date"].replace("/", "-")
         qd, qp = price_on_or_before(prices, bank, qend_iso)
+        pay = payouts.get(bank)
+        dps_est = (eps * pay) if (eps is not None and eps > 0 and pay is not None) else None
+        div_yield = (dps_est / last_p) if (dps_est is not None and last_p and last_p > 0) else None
         out[bank] = {
             "eps": round(eps, 1) if eps is not None else None, "bvps": round(bvps, 1) if bvps is not None else None,
             "pe": round(last_p / eps, 2) if (last_p and eps and eps > 0) else None,
@@ -347,6 +382,9 @@ def valuation(metrics: dict, prices: dict, shares: dict, ownership: dict | None 
             "equity": round(eq) if eq is not None else None,
             "price": last_p, "price_date": last_d, "price_qend": qp, "price_qend_date": qd,
             "mcap": last_p * sh / 1e6 if last_p else None,
+            "payout_ratio": round(pay, 4) if pay is not None else None,
+            "dps_est": round(dps_est, 1) if dps_est is not None else None,
+            "div_yield": round(div_yield, 4) if div_yield is not None else None,
             "as_of": m["date"], "shares_note": note,
         }
         if own:
@@ -783,6 +821,7 @@ def run(workbook: str, out_root: str = "analysis", prices_path: str | None = Non
     wb = load_workbook(workbook, data_only=True)
     try:
         data = {b: BankData(wb, b) for b in BANKS if f"{b} баланс" in wb.sheetnames}
+        payouts = read_dividend_payouts(wb)
         import advanced_ratios as ar
         ar.attach_extra(wb, data)
     finally:
@@ -817,7 +856,7 @@ def run(workbook: str, out_root: str = "analysis", prices_path: str | None = Non
     if ownership:
         for b, o in ownership.items():
             shares.setdefault(b, o.get("total_shares"))
-    vals = valuation(metrics, prices, shares, ownership) if prices and shares else {}
+    vals = valuation(metrics, prices, shares, ownership, payouts) if prices and shares else {}
 
     hl = highlights(metrics, period) + ownership_highlights(vals, ownership or {}, period)
     import extended_analysis as _ea
@@ -877,9 +916,24 @@ def run(workbook: str, out_root: str = "analysis", prices_path: str | None = Non
             if v["eps"] is None:
                 new_f[b] = fund_old.get(b, {})
                 continue
+            va_b = ext.get("valuation", {}).get(b) or {}
             new_f[b] = {"eps": v["eps"], "bvps": v["bvps"], "pe": v["pe"] or 0, "pb": v["pb"] or 0,
                         "shares": v["shares"], "ttm_profit": v["ttm_profit"], "equity": v["equity"],
                         "as_of": v["as_of"]}
+            if v.get("payout_ratio") is not None:
+                new_f[b]["payout_ratio"] = v["payout_ratio"]
+            if v.get("div_yield") is not None:
+                new_f[b]["div_yield"] = v["div_yield"]
+            if metrics.get(b, {}).get("profit_ytd_yoy") is not None:
+                new_f[b]["profit_yoy"] = round(metrics[b]["profit_ytd_yoy"], 4)
+            if va_b.get("sustainable_growth") is not None:
+                new_f[b]["sustainable_growth"] = round(va_b["sustainable_growth"], 4)
+            if va_b.get("peg") is not None:
+                new_f[b]["peg"] = round(va_b["peg"], 2)
+            if va_b.get("pegy") is not None:
+                new_f[b]["pegy"] = round(va_b["pegy"], 2)
+            if va_b.get("pegy_sust") is not None:
+                new_f[b]["pegy_sust"] = round(va_b["pegy_sust"], 2)
             if v.get("ff_pct") is not None:
                 new_f[b].update({"free_float": v["ff_pct"],
                                  "holders_over5": (v.get("over5") or {}).get("holders"), "pct_over5": v.get("dom_pct"),

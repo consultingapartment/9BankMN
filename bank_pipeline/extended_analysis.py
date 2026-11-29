@@ -203,17 +203,52 @@ def stock_stats(prices: dict, vals: dict, ownership: dict) -> dict:
 
 
 def valuation_extra(vals: dict, metrics: dict) -> dict:
+    """Graham Number болон Питер Линчийн өсөлт/ногдол ашигт суурилсан үнэлгээ (P/E, PEG, PEGY).
+      • PEG  = P/E ÷ (ашгийн өсөлт %) — зөвхөн эерэг өсөлттэй үед
+      • PEGY = P/E ÷ (ашгийн өсөлт % + ногдол ашгийн өгөөж %) — Линчийн дүрэм: < 1.0 бол анхаарал татах
+      • Тогтвортой өсөлт g_sust = ROE × (1 − ногдол ашиг тараах хувь) — нэг улирлын огцом савлагааг тэгшилнэ."""
     out = {}
     for b, v in vals.items():
         m = metrics[b]
         eps, bvps, p = v.get("eps"), v.get("bvps"), v.get("price")
+        pe = v.get("pe")
         graham = math.sqrt(22.5 * eps * bvps) if eps and bvps and eps > 0 and bvps > 0 else None
         g = m.get("profit_ytd_yoy")
+        roe = m.get("roe")
+        pay = v.get("payout_ratio")
+        div_y = v.get("div_yield")
+        if div_y is None and pay is not None and eps and eps > 0 and p and p > 0:
+            div_y = (eps * pay) / p
+        g_sust = (roe * (1.0 - pay)) if (roe is not None and pay is not None) else None
+
+        peg = (pe / (g * 100.0)) if (pe and pe > 0 and g is not None and g > 0) else None
+        pegy = (pe / ((g + div_y) * 100.0)) if (
+            pe and pe > 0 and g is not None and g > 0 and div_y is not None and (g + div_y) > 0
+        ) else None
+        peg_sust = (pe / (g_sust * 100.0)) if (pe and pe > 0 and g_sust is not None and g_sust > 0) else None
+        pegy_sust = (pe / ((g_sust + div_y) * 100.0)) if (
+            pe and pe > 0 and g_sust is not None and g_sust > 0 and div_y is not None and (g_sust + div_y) > 0
+        ) else None
+
+        ref_pegy = pegy if pegy is not None else pegy_sust
+        if ref_pegy is None:
+            signal = None
+        elif ref_pegy < 1.0:
+            signal = "Сонирхолтой (<1.0)"
+        elif ref_pegy <= 1.5:
+            signal = "Хэвийн (1.0–1.5)"
+        else:
+            signal = "Үнэтэй (>1.5)"
+
         out[b] = {
-            "earnings_yield": _sd(eps, p), "roe_pb": _sd(m["roe"], v.get("pb")),
+            "earnings_yield": _sd(eps, p), "roe_pb": _sd(roe, v.get("pb")),
             "mcap_assets": _sd(v.get("mcap"), m["assets"]),
             "graham": graham, "graham_gap": _g(graham, p) if graham else None,
-            "peg": (v["pe"] / (g * 100)) if v.get("pe") and g and g > 0 else None,
+            "payout_ratio": pay, "div_yield": div_y,
+            "profit_yoy": g, "sustainable_growth": g_sust,
+            "peg": peg, "pegy": pegy,
+            "peg_sust": peg_sust, "pegy_sust": pegy_sust,
+            "lynch_signal": signal,
         }
     return out
 
@@ -320,6 +355,21 @@ def highlights(ext: dict, metrics: dict) -> list[str]:
     if gv:
         b, x = max(gv, key=lambda t: t[1])
         L.append(f"Graham тоотой харьцуулахад хамгийн их зөрүүтэй: {b} (Graham тоо ханшаас {x:+.0%}).")
+    py = [(b, v) for b, v in ext["valuation"].items() if v.get("pegy") is not None]
+    if py:
+        best_b, best_v = min(py, key=lambda t: t[1]["pegy"])
+        L.append(
+            f"Питер Линчийн PEGY (P/E ÷ (өсөлт + ногдол өгөөж)): хамгийн бага {best_b} "
+            f"(PEGY {best_v['pegy']:.2f}, PEG {best_v['peg']:.2f}); "
+            + f"{sum(1 for _, v in py if v['pegy'] < 1.0)}/{len(py)} банк < 1.0 бүсэд байна."
+        )
+        flipped = [(b, v) for b, v in py if v.get("peg") is not None and v["peg"] > 1.0 and v["pegy"] < 1.0]
+        if flipped:
+            L.append(
+                "Ногдол ашгийг тооцоход Линчийн босго (<1.0) руу орсон: "
+                + ", ".join(f"{b} (PEG {v['peg']:.2f} → PEGY {v['pegy']:.2f}, өгөөж {fp(v['div_yield'])})" for b, v in flipped)
+                + "."
+            )
     fc = [(b, f) for b, f in ext["forecast"].items() if f and b in ba.MSE_BANKS]
     if fc:
         L.append("Дараагийн улирлын дан ашгийн чиг хандлагын тооцоо (МХБ): "
@@ -553,7 +603,36 @@ def make_charts(data, metrics, adv, ext, out_dir: Path) -> dict[str, list[Path]]
         ax.margins(.2)
         fig.tight_layout()
         ar._label_points(ax, pts)
-        C["valuation"] = [ar._save(fig, out_dir / "ext_pe_growth.png")]
+        val_charts = [ar._save(fig, out_dir / "ext_pe_growth.png")]
+        # Питер Линчийн PEG ба PEGY харьцуулалт (босго = 1.0)
+        if any(va[b].get("pegy") is not None or va[b].get("pegy_sust") is not None for b in va):
+            bs_l = sorted(
+                va,
+                key=lambda b: va[b]["pegy"] if va[b].get("pegy") is not None
+                else (va[b]["pegy_sust"] if va[b].get("pegy_sust") is not None else 99),
+            )
+            fig2, ax2 = plt.subplots(figsize=(8.6, 4.3))
+            ar._hbars(
+                ax2,
+                bs_l,
+                [
+                    ("PEG (YoY өсөлт)", [va[b].get("peg") for b in bs_l], ar.SERIES[1]),
+                    ("PEGY (YoY + ногдол өгөөж)", [va[b].get("pegy") for b in bs_l], ar.SERIES[0]),
+                    ("PEGY (тогтвортой g + ногдол)", [va[b].get("pegy_sust") for b in bs_l], ar.SERIES[2]),
+                ],
+                fmt="{:.2f}",
+                ref=1.0,
+                ref_label="Линчийн босго = 1.0",
+            )
+            ax2.set_title("Питер Линчийн үнэлгээ: PEG ба PEGY (< 1.0 = сонирхолтой)")
+            ax2.legend(loc="upper center", bbox_to_anchor=(.5, -.11), ncol=3, fontsize=8)
+            fig2.tight_layout(rect=(0, .05, 1, 1))
+            val_charts.append(ar._save(
+                fig2,
+                out_dir / "ext_lynch_peg_pegy.png",
+                "'—' = сөрөг YoY ашгийн өсөлттэй тул PEG/PEGY(YoY) бодохгүй. Ногдол өгөөж = EPS_TTM × тараах хувь / ханш.",
+            ))
+        C["valuation"] = val_charts
 
     # I. прогноз — small multiples
     fc = ext["forecast"]
@@ -690,14 +769,38 @@ def sections(ext: dict, metrics: dict, charts: dict, vals: dict) -> list[dict]:
                   "charts": charts.get("stock", [])})
     va = ext["valuation"]
     if va:
-        S.append({"title": "Өргөтгөсөн үнэлгээ (МХБ-ийн 5 банк)",
-                  "tables": [("Үнэлгээний харьцаа", ["Банк", "E/P", "ROE / P/B", "Зах зээлийн үнэлгээ / хөрөнгө",
-                                                     "Graham тоо, ₮", "Graham ханшаас", "PEG"],
-                              [[b, fp(va[b]["earnings_yield"]), "—" if va[b]["roe_pb"] is None else f"{va[b]['roe_pb']:.1%}",
-                                fp(va[b]["mcap_assets"]), f0(va[b]["graham"]), fp(va[b]["graham_gap"], True),
-                                "—" if va[b]["peg"] is None else f"{va[b]['peg']:.2f}"] for b in va])],
-                  "notes": ["Graham тоо = √(22.5 × EPS × BVPS). ROE / P/B — өндөр бол өгөөжтэй харьцуулахад хямд. "
-                            "PEG = P/E / (ашгийн өсөлт × 100); зөвхөн эерэг өсөлттэй үед."],
+        def f2(x):
+            return "—" if x is None else f"{x:.2f}"
+
+        val_tables = [
+            ("Үнэлгээний харьцаа", ["Банк", "E/P", "ROE / P/B", "Зах зээлийн үнэлгээ / хөрөнгө",
+                                    "Graham тоо, ₮", "Graham ханшаас", "PEG", "PEGY"],
+             [[b, fp(va[b]["earnings_yield"]), "—" if va[b]["roe_pb"] is None else f"{va[b]['roe_pb']:.1%}",
+               fp(va[b]["mcap_assets"]), f0(va[b]["graham"]), fp(va[b]["graham_gap"], True),
+               f2(va[b]["peg"]), f2(va[b]["pegy"])] for b in va]),
+            ("Питер Линчийн үнэлгээ: P/E, PEG ба PEGY (ногдол ашиг оруулсан)",
+             ["Банк", "P/E", "Ашгийн өсөлт (YoY)", "Тогтвортой g*", "Тараах хувь", "Ногдол өгөөж*",
+              "PEG (YoY)", "PEGY (YoY)", "PEGY (тогтвортой g)"],
+             [[b,
+               f"{vals[b]['pe']:.2f}x" if (vals.get(b) or {}).get("pe") else "—",
+               fp(va[b].get("profit_yoy"), True),
+               fp(va[b].get("sustainable_growth")),
+               fp(va[b].get("payout_ratio")),
+               fp(va[b].get("div_yield")),
+               f2(va[b].get("peg")),
+               f2(va[b].get("pegy")),
+               f2(va[b].get("pegy_sust"))] for b in va]),
+        ]
+        S.append({"title": "Өргөтгөсөн үнэлгээ ба Питер Линчийн PEG / PEGY (МХБ-ийн 5 банк)",
+                  "tables": val_tables,
+                  "notes": [
+                      "Graham тоо = √(22.5 × EPS × BVPS). ROE / P/B — өндөр бол өгөөжтэй харьцуулахад хямд.",
+                      "Питер Линчийн дүрэм: PEG = P/E ÷ (өсөлт %), PEGY = P/E ÷ (өсөлт % + ногдол ашгийн өгөөж %). "
+                      "< 1.0 бол өсөлт ба ногдол ашигтай харьцуулахад анхаарал татах, > 1.0 бол харьцангуй үнэтэй байж болзошгүй.",
+                      "* Тараах хувь (payout ratio) нь workbook-ийн 'Гүйцэх — ногдол ашиг' хуудаснаас авсан; "
+                      "тогтвортой өсөлт g = ROE × (1 − тараах хувь); ногдол ашгийн тооцоот өгөөж = EPS(TTM) × тараах хувь ÷ ханш. "
+                      "Нэг удаагийн ашгийн савлагаа ихтэй эсвэл YoY сөрөг үед 'PEGY (тогтвортой g)' баганыг хамт харна уу.",
+                  ],
                   "charts": charts.get("valuation", [])})
     fc = ext["forecast"]
     S.append({"title": "Прогноз: дараагийн улирлын ашгийн чиг хандлага",
