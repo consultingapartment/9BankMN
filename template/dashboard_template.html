@@ -2,6 +2,7 @@
 <html lang="mn">
 <head>
 <meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>5 банкны техникийн ба суурь шинжилгээ</title>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/echarts/5.4.3/echarts.min.js"></script>
 <style>
@@ -15,56 +16,80 @@
   body{margin:0;background:var(--bg);color:var(--text);font-family:var(--font);}
   header{padding:18px 26px 10px;border-bottom:1px solid var(--border);}
   header h1{margin:0;font-size:20px;letter-spacing:.3px;}
-  header p{margin:4px 0 0;color:var(--muted);font-size:12.5px;}
+  header p{margin:4px 0 0;color:var(--muted);font-size:12.5px;line-height:1.5;}
   .tabs{display:flex;gap:6px;padding:14px 26px 0;flex-wrap:wrap;}
   .tab{padding:9px 18px;border-radius:8px 8px 0 0;background:var(--panel2);color:var(--muted);
-       cursor:pointer;font-size:14px;font-weight:600;border:1px solid var(--border);border-bottom:none;}
+       cursor:pointer;font-size:14px;font-weight:600;border:1px solid var(--border);border-bottom:none;
+       user-select:none;transition:background .15s,color .15s;}
+  .tab:hover{color:var(--text);}
   .tab.active{background:var(--panel);color:var(--text);border-color:var(--accent);}
   .wrap{padding:0 26px 30px;background:var(--panel);border-top:2px solid var(--accent);}
-  .top-row{display:flex;gap:14px;padding:18px 0 6px;flex-wrap:wrap;align-items:baseline;}
-  .price-now{font-size:30px;font-weight:700;}
+  .top-row{display:flex;gap:14px;padding:18px 0 8px;flex-wrap:wrap;align-items:center;}
+  .price-now{font-size:30px;font-weight:700;line-height:1.1;}
   .price-chg{font-size:14px;font-weight:600;padding:3px 9px;border-radius:6px;}
   .price-chg.up{color:var(--up);background:rgba(38,166,91,.15);}
   .price-chg.down{color:var(--down);background:rgba(224,69,92,.15);}
-  .ma-legend{display:flex;gap:16px;font-size:13px;color:var(--muted);margin-left:auto;}
+  .range-btns{display:flex;gap:5px;margin-left:8px;}
+  .rbtn{padding:4px 10px;border-radius:6px;border:1px solid var(--border);background:var(--panel2);
+        color:var(--muted);font-size:12px;font-weight:600;cursor:pointer;}
+  .rbtn:hover{color:var(--text);border-color:var(--accent);}
+  .rbtn.active{background:rgba(79,143,240,.2);color:var(--text);border-color:var(--accent);}
+  .ma-legend{display:flex;gap:16px;font-size:13px;color:var(--muted);margin-left:auto;flex-wrap:wrap;}
   .ma-legend b{font-weight:700;}
-  .grid{display:grid;grid-template-columns:1fr 300px;gap:16px;}
+  .grid{display:grid;grid-template-columns:1fr 310px;gap:16px;}
   .chartcol{min-width:0;}
-  #chart{width:100%;height:640px;}
+  #chart{width:100%;height:650px;}
   .side{display:flex;flex-direction:column;gap:12px;}
   .card{background:var(--panel2);border:1px solid var(--border);border-radius:10px;padding:14px 16px;}
   .card h3{margin:0 0 10px;font-size:13.5px;letter-spacing:.4px;color:var(--text);text-transform:uppercase;}
   .card ul{margin:0;padding-left:16px;color:#c7d2e0;font-size:13px;line-height:1.75;}
-  .scen{border-radius:8px;padding:9px 11px;margin-bottom:8px;font-size:12.5px;}
+  .scen{border-radius:8px;padding:9px 11px;margin-bottom:8px;font-size:12.5px;line-height:1.45;}
+  .scen:last-child{margin-bottom:0;}
   .scen b{display:block;font-size:13px;margin-bottom:3px;}
   .scen.up{background:rgba(38,166,91,.14);border:1px solid rgba(38,166,91,.4);}
   .scen.side{background:rgba(232,177,58,.14);border:1px solid rgba(232,177,58,.4);}
   .scen.down{background:rgba(224,69,92,.14);border:1px solid rgba(224,69,92,.4);}
   .scen .pct{float:right;}
   .stars{display:flex;justify-content:space-between;font-size:12.5px;margin-bottom:8px;color:#c7d2e0;}
+  .stars:last-child{margin-bottom:0;}
   .stars span.gold{color:var(--gold);letter-spacing:1px;}
   .bottom-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-top:16px;}
-  .lvl-row{display:flex;justify-content:space-between;font-size:13px;padding:5px 0;border-bottom:1px dashed var(--border);color:#c7d2e0;}
-  .lvl-row b{color:var(--text);}
-  .fund-table{width:100%;border-collapse:collapse;margin-top:18px;font-size:13.5px;}
-  .fund-table th,.fund-table td{padding:9px 12px;text-align:right;border-bottom:1px solid var(--border);}
-  .fund-table th:first-child,.fund-table td:first-child{text-align:left;}
-  .fund-table th{color:var(--muted);font-weight:600;font-size:12px;text-transform:uppercase;}
-  .fund-table tr:hover{background:rgba(255,255,255,.03);}
-  .disclaimer{color:var(--muted);font-size:11.5px;margin-top:10px;line-height:1.6;}
-  .badge{display:inline-block;padding:2px 8px;border-radius:5px;font-size:11px;font-weight:700;margin-left:8px;}
-  .footer-note{padding:16px 26px;color:var(--muted);font-size:11.5px;}
+  .lvl-row{display:flex;justify-content:space-between;font-size:13px;padding:5px 0;border-bottom:1px dashed var(--border);color:#c7d2e0;gap:8px;}
+  .lvl-row:last-child{border-bottom:none;}
+  .lvl-row b{color:var(--text);white-space:nowrap;}
+  .table-scroll{width:100%;overflow-x:auto;margin-top:12px;}
+  .fund-table{width:100%;min-width:780px;border-collapse:collapse;font-size:13px;}
+  .fund-table th,.fund-table td{padding:9px 11px;text-align:right;border-bottom:1px solid var(--border);white-space:nowrap;}
+  .fund-table th:first-child,.fund-table td:first-child{text-align:left;font-weight:600;}
+  .fund-table th{color:var(--muted);font-weight:600;font-size:11.5px;text-transform:uppercase;}
+  .fund-table tbody tr{cursor:pointer;transition:background .12s;}
+  .fund-table tbody tr:hover{background:rgba(255,255,255,.04);}
+  .fund-table tbody tr.active-row{background:rgba(79,143,240,.12);}
+  .fund-note{color:var(--muted);font-size:11.5px;margin-top:8px;line-height:1.5;}
+  .disclaimer{color:var(--muted);font-size:11.5px;margin-top:6px;line-height:1.6;}
+  .footer-note{padding:16px 26px;color:var(--muted);font-size:11.5px;line-height:1.5;}
+  @media (max-width:1080px){
+    .grid{grid-template-columns:1fr;}
+    .bottom-grid{grid-template-columns:repeat(2,1fr);}
+  }
+  @media (max-width:680px){
+    header,.tabs,.wrap,.footer-note{padding-left:14px;padding-right:14px;}
+    .bottom-grid{grid-template-columns:1fr;}
+    #chart{height:520px;}
+    .ma-legend{margin-left:0;}
+    .price-now{font-size:24px;}
+  }
 </style>
 </head>
 <body>
 
 <header>
   <h1>МХБ-д бүртгэлтэй 5 банкны техникийн ба суурь үнэлгээний шинжилгээ</h1>
-  <p>Эх сурвалж: МХБ-ийн арилжааны түүх (өдрийн OHLC, автоматаар шинэчлэгддэг) + Есөн банк шинжилгээ.xlsx + ҮЦТХТ (нийт гаргасан хувьцаа). Интерактив: чирж томруулах, hover-ээр дэлгэрэнгүй.</p>
+  <p>Эх сурвалж: МХБ-ийн арилжааны түүх (өдрийн OHLC, автоматаар шинэчлэгддэг) + Есөн банк шинжилгээ.xlsx + ҮЦТХТ (нийт гаргасан хувьцаа ба эзэмшлийн төвлөрөл). Интерактив: чирж томруулах, hover-ээр дэлгэрэнгүй.</p>
   <p style="font-size:12px;color:var(--muted);">Сүүлд шинэчилсэн: <!--LAST_UPDATED--> &nbsp;·&nbsp; <a href="Есөн_банк_шинжилгээ.xlsx" style="color:var(--accent);">📥 Excel workbook татах</a></p>
 </header>
 
-<div class="tabs" id="tabs"></div>
+<div class="tabs" id="tabs" role="tablist"></div>
 <div class="wrap">
   <div class="top-row">
     <div>
@@ -72,6 +97,12 @@
       <div id="priceDate" style="color:var(--muted);font-size:12px;"></div>
     </div>
     <span class="price-chg" id="priceChg"></span>
+    <div class="range-btns" id="rangeBtns">
+      <button type="button" class="rbtn" data-days="65">3 сар</button>
+      <button type="button" class="rbtn" data-days="130">6 сар</button>
+      <button type="button" class="rbtn active" data-days="260">1 жил</button>
+      <button type="button" class="rbtn" data-days="0">Бүгд</button>
+    </div>
     <div class="ma-legend">
       <span style="color:#4f8ff0"><b>MA7</b> <span id="ma7v"></span></span>
       <span style="color:#e0455c"><b>MA25</b> <span id="ma25v"></span></span>
@@ -115,15 +146,18 @@
     <div class="card"><h3 style="color:var(--down)">Эсэргүүцэл (дээд түвшин)</h3><div id="resList"></div></div>
     <div class="card"><h3>Гол техникийн үзүүлэлт</h3><div id="metricList"></div></div>
     <div class="card"><h3>Тайлбар</h3>
-      <div class="disclaimer">Энэхүү шинжилгээ түүхэн өгөгдөл, техникийн үзүүлэлтэд тулгуурласан. Хувилбаруудын магадлал, Wyckoff шат нь техникийн дохионы эвлүүлгээс гаргасан ойролцоо тооцоо бөгөөд баталгаа биш. BOS/CHoCH нь тодорхой дүрэмт алгоритмаар тооцсон (swing structure), харин Elliott Wave долгионы тоолол нь мэргэжлийн шинжээч хоорондоо ч тохирдоггүй хэт субьектив шинжтэй тул энд тооцоогүй болно — худал итгэл төрүүлэхээс зайлсхийв. Хөрөнгө оруулалтын шийдвэрийг өөрийн эрсдэлээр гаргана уу.</div>
+      <div class="disclaimer">Энэхүү шинжилгээ түүхэн өгөгдөл, техникийн үзүүлэлтэд тулгуурласан. Хувилбаруудын магадлал, Wyckoff шат нь техникийн дохионы эвлүүлгээс гаргасан ойролцоо тооцоо бөгөөд баталгаа биш. BOS/CHoCH нь тодорхой дүрэмт алгоритмаар тооцсон (swing structure), харин Elliott Wave долгионы тоолол нь хэт субьектив тул энд оруулаагүй. Хөрөнгө оруулалтын шийдвэрийг өөрийн эрсдэлээр гаргана уу.</div>
     </div>
   </div>
 
-  <h3 style="margin-top:26px;color:var(--text);font-size:14px;letter-spacing:.4px;text-transform:uppercase;">5 банкны суурь үнэлгээний харьцуулалт (2026/06/30 санхүү, өнөөгийн ханш)</h3>
-  <table class="fund-table" id="fundTable"></table>
+  <h3 id="fundTitle" style="margin-top:26px;color:var(--text);font-size:14px;letter-spacing:.4px;text-transform:uppercase;">5 банкны суурь үнэлгээ ба эзэмшлийн харьцуулалт</h3>
+  <div class="table-scroll">
+    <table class="fund-table" id="fundTable"></table>
+  </div>
+  <div class="fund-note" id="fundNote"></div>
 </div>
 
-<div class="footer-note">Хийсэн: Claude · Excel workbook болон МХБ-ийн арилжааны түүхтэй шууд уялдаатай (өгөгдөл шууд оруулсан, дахин тооцоолол JS-ээр real-time хийгдэнэ).</div>
+<div class="footer-note">Excel workbook, МХБ-ийн арилжааны түүх болон ҮЦТХТ-ийн төвлөрлийн судалгаатай шууд уялдаатай — бүх техникийн үзүүлэлт (MA, Wilder RSI-14, MACD, SMC, Wyckoff) болон харьцаа JS-ээр шууд тооцоологдоно.</div>
 
 <script>
 const PRICE = /*__PRICE_JSON__*/;
@@ -133,6 +167,7 @@ const TICKER = {'Төрийн банк':'SBM · 564','ХасБанк':'XAC · 56
 
 let chart = echarts.init(document.getElementById('chart'), null, {renderer:'canvas'});
 let currentBank = BANKS[0];
+let currentRangeDays = 260;
 
 function sma(arr, period){
   const out = new Array(arr.length).fill(null);
@@ -144,39 +179,61 @@ function sma(arr, period){
   }
   return out;
 }
+
+// SMA-ээр эхлүүлсэн стандарт EMA (null утгуудыг алгасна)
 function ema(arr, period){
   const out = new Array(arr.length).fill(null);
-  const k = 2/(period+1);
-  let prev = null;
+  const k = 2 / (period + 1);
+  let sum = 0, cnt = 0, prev = null;
   for(let i=0;i<arr.length;i++){
-    if(arr[i]==null){out[i]=prev;continue;}
-    prev = prev==null ? arr[i] : arr[i]*k + prev*(1-k);
-    out[i] = prev;
+    const v = arr[i];
+    if(v == null || Number.isNaN(v)) continue;
+    if(prev == null){
+      sum += v;
+      cnt++;
+      if(cnt === period){
+        prev = sum / period;
+        out[i] = prev;
+      }
+    } else {
+      prev = v * k + prev * (1 - k);
+      out[i] = prev;
+    }
   }
   return out;
 }
+
+// Wilder-ийн RMA тэгшитгэлтэй стандарт RSI(14)
 function rsi(closes, period=14){
   const out = new Array(closes.length).fill(null);
-  let gains=[], losses=[];
-  for(let i=1;i<closes.length;i++){
-    const d = closes[i]-closes[i-1];
-    gains.push(Math.max(d,0)); losses.push(Math.max(-d,0));
+  if(closes.length <= period) return out;
+  let avgGain = 0, avgLoss = 0;
+  for(let i=1;i<=period;i++){
+    const d = closes[i] - closes[i-1];
+    if(d >= 0) avgGain += d; else avgLoss += -d;
   }
-  for(let i=period;i<=gains.length;i++){
-    const g = gains.slice(i-period,i).reduce((a,b)=>a+b,0)/period;
-    const l = losses.slice(i-period,i).reduce((a,b)=>a+b,0)/period;
-    const rs = l===0 ? 100 : g/l;
-    out[i] = 100 - 100/(1+rs);
+  avgGain /= period;
+  avgLoss /= period;
+  out[period] = avgLoss === 0 ? (avgGain === 0 ? 50 : 100) : (100 - 100 / (1 + avgGain / avgLoss));
+  for(let i=period+1;i<closes.length;i++){
+    const d = closes[i] - closes[i-1];
+    const gain = d > 0 ? d : 0;
+    const loss = d < 0 ? -d : 0;
+    avgGain = (avgGain * (period - 1) + gain) / period;
+    avgLoss = (avgLoss * (period - 1) + loss) / period;
+    out[i] = avgLoss === 0 ? (avgGain === 0 ? 50 : 100) : (100 - 100 / (1 + avgGain / avgLoss));
   }
   return out;
 }
+
 function macdCalc(closes){
-  const e12 = ema(closes,12), e26 = ema(closes,26);
+  const e12 = ema(closes, 12), e26 = ema(closes, 26);
   const macdLine = closes.map((_,i)=> (e12[i]!=null && e26[i]!=null) ? e12[i]-e26[i] : null);
-  const signal = ema(macdLine.map(v=>v==null?0:v), 9);
+  const signal = ema(macdLine, 9);
   const hist = macdLine.map((v,i)=> (v!=null && signal[i]!=null) ? v - signal[i] : null);
   return {macdLine, signal, hist};
 }
+
 function findSR(highs, lows, window=5, lookback=300, n=6){
   const nH = highs.length;
   const start = Math.max(0, nH-lookback);
@@ -204,9 +261,11 @@ function findSR(highs, lows, window=5, lookback=300, n=6){
   scored.sort((a,b)=>a-b);
   return scored;
 }
-function fmt(v, d=2){ return v==null ? '-' : Number(v).toLocaleString('en-US',{minimumFractionDigits:d,maximumFractionDigits:d}); }
-function fmt0(v){ return v==null ? '-' : Math.round(v).toLocaleString('en-US'); }
-function stars(n){ return '★'.repeat(n)+'☆'.repeat(5-n); }
+
+function fmt(v, d=2){ return (v==null || Number.isNaN(v)) ? '—' : Number(v).toLocaleString('en-US',{minimumFractionDigits:d,maximumFractionDigits:d}); }
+function fmt0(v){ return (v==null || Number.isNaN(v)) ? '—' : Math.round(v).toLocaleString('en-US'); }
+function fmtPct(v, d=2){ return (v==null || Number.isNaN(v)) ? '—' : (v*100).toFixed(d)+'%'; }
+function stars(n){ const c = Math.max(1, Math.min(5, Math.round(n))); return '★'.repeat(c)+'☆'.repeat(5-c); }
 
 // ---------- Smart Money Concepts: swing structure, BOS/CHoCH, liquidity ----------
 function detectSwings(highs, lows, k=3){
@@ -258,35 +317,36 @@ function classifyStructure(altSwings){
   }
   return out;
 }
-function liquidityZones(altSwings, tol=0.005){
+function liquidityZones(altSwings, lastPrice, tol=0.005){
   const highs = altSwings.filter(s=>s.type==='H').slice(-14);
   const lows = altSwings.filter(s=>s.type==='L').slice(-14);
   function cluster(arr){
     const seen = new Set(); const zones=[];
     for(let i=0;i<arr.length;i++)
       for(let j=i+1;j<arr.length;j++)
-        if(Math.abs(arr[i].price-arr[j].price)/arr[i].price < tol){
-          const key = Math.round((arr[i].price+arr[j].price)/2);
-          if(!seen.has(key)){ seen.add(key); zones.push({price:(arr[i].price+arr[j].price)/2, i:Math.max(arr[i].i,arr[j].i)}); }
+        if(arr[i].price>0 && Math.abs(arr[i].price-arr[j].price)/arr[i].price < tol){
+          const mid = (arr[i].price+arr[j].price)/2;
+          const key = Math.round(mid);
+          if(!seen.has(key)){ seen.add(key); zones.push({price:mid, i:Math.max(arr[i].i,arr[j].i)}); }
         }
-    return zones;
+    return zones.sort((a,b)=>Math.abs(a.price-lastPrice)-Math.abs(b.price-lastPrice)).slice(0,3);
   }
   return {highLiq: cluster(highs), lowLiq: cluster(lows)};
 }
 
-// ---------- Wyckoff phase (heuristic, not algorithmically rigorous) ----------
+// ---------- Wyckoff phase (heuristic) ----------
 function wyckoffPhase(closes, highs, lows, vols, n=60){
-  n = Math.min(n, closes.length-1);
+  n = Math.max(4, Math.min(n, closes.length));
   const rH = highs.slice(-n), rL = lows.slice(-n), rV = vols.slice(-n);
   const rangeHigh = Math.max(...rH), rangeLow = Math.min(...rL);
   const last = closes[closes.length-1];
   const pos = (last-rangeLow)/(rangeHigh-rangeLow || 1);
-  const half = Math.floor(n/2);
+  const half = Math.max(1, Math.floor(n/2));
   const volFirst = rV.slice(0,half).reduce((a,b)=>a+b,0), volSecond = rV.slice(half).reduce((a,b)=>a+b,0);
   const volTrend = volSecond > volFirst*1.15 ? 'нэмэгдэж' : (volSecond < volFirst*0.85 ? 'буурч' : 'тогтвортой');
   const rangeFirst = Math.max(...rH.slice(0,half)) - Math.min(...rL.slice(0,half));
   const rangeSecond = Math.max(...rH.slice(half)) - Math.min(...rL.slice(half));
-  const contracting = rangeSecond < rangeFirst*0.72;
+  const contracting = rangeFirst > 0 && rangeSecond < rangeFirst*0.72;
   let phase, desc;
   if(pos<0.35 && contracting){ phase='Хуримтлал (Accumulation)'; desc='Үнэ сүүлийн '+n+' өдрийн доод хэсэгт хязгаарлагдмал хэлбэлзэлтэй.'; }
   else if(pos>0.65 && contracting){ phase='Түгээлт (Distribution)'; desc='Үнэ сүүлийн '+n+' өдрийн дээд хэсэгт хязгаарлагдмал хэлбэлзэлтэй.'; }
@@ -296,13 +356,29 @@ function wyckoffPhase(closes, highs, lows, vols, n=60){
   return {phase, desc, pos, volTrend};
 }
 
+function calcStartPct(n, days){
+  if(!days || n <= days) return 0;
+  return Math.max(0, Math.round((1 - days / n) * 100));
+}
+
 function render(bank){
   currentBank = bank;
-  document.querySelectorAll('.tab').forEach(t=>t.classList.toggle('active', t.dataset.bank===bank));
+  document.querySelectorAll('.tab').forEach(t=>{
+    const active = t.dataset.bank===bank;
+    t.classList.toggle('active', active);
+    t.setAttribute('aria-selected', active ? 'true' : 'false');
+  });
+  document.querySelectorAll('#fundTable tbody tr').forEach(tr=>{
+    tr.classList.toggle('active-row', tr.dataset.bank===bank);
+  });
 
   const d = PRICE[bank];
+  if(!d || !d.date || d.date.length === 0) return;
   const dates = d.date, opens=d.open, highs=d.high, lows=d.low, closes=d.close, vols=d.volume;
   const n = dates.length;
+  const last = closes[n-1];
+  const prevClose = n >= 2 ? closes[n-2] : last;
+
   const ma7 = sma(closes,7), ma25 = sma(closes,25), ma99 = sma(closes,99);
   const rsiArr = rsi(closes,14);
   const {macdLine, signal, hist} = macdCalc(closes);
@@ -313,7 +389,7 @@ function render(bank){
   const altSwings = alternateSwings(rawSwings);
   const structure = classifyStructure(altSwings);
   const events = structure.filter(s=>s.event).slice(-4);
-  const liq = liquidityZones(altSwings);
+  const liq = liquidityZones(altSwings, last);
 
   document.getElementById('smcList').innerHTML = events.length ? events.map(e=>{
     const tag = e.event==='BOS' ? '<b style="color:#4f8ff0">BOS</b>' : '<b style="color:#e8b13a">CHoCH</b>';
@@ -325,17 +401,18 @@ function render(bank){
   const wy = wyckoffPhase(closes, highs, lows, vols, 60);
   document.getElementById('wyckoffBody').innerHTML = `<b style="color:var(--text);font-size:13.5px;">${wy.phase}</b><br/>${wy.desc}<br/>Эзлэхүүн сүүлийн үед ${wy.volTrend} байна.`;
 
-
-  const last = closes[n-1], prevClose = closes[n-2];
-  const chg = last - prevClose, chgPct = chg/prevClose*100;
-  document.getElementById('priceNow').textContent = fmt(last,1)+'₮';
-  document.getElementById('priceDate').textContent = `${TICKER[bank]}  ·  ${dates[n-1]}`;
+  const chg = last - prevClose;
+  const chgPct = prevClose > 0 ? (chg / prevClose * 100) : 0;
+  document.getElementById('priceNow').textContent = fmt(last, last % 1 === 0 ? 0 : 1)+'₮';
+  document.getElementById('priceDate').textContent = `${TICKER[bank] || bank}  ·  ${dates[n-1]}`;
   const chgEl = document.getElementById('priceChg');
   chgEl.textContent = (chg>=0?'▲ ':'▼ ')+fmt(Math.abs(chg),1)+' ('+fmt(Math.abs(chgPct),2)+'%)';
   chgEl.className = 'price-chg ' + (chg>=0?'up':'down');
-  document.getElementById('ma7v').textContent = fmt(ma7[n-1]);
-  document.getElementById('ma25v').textContent = fmt(ma25[n-1]);
-  document.getElementById('ma99v').textContent = fmt(ma99[n-1]);
+
+  const lMa7 = ma7[n-1], lMa25 = ma25[n-1], lMa99 = ma99[n-1];
+  document.getElementById('ma7v').textContent = fmt(lMa7);
+  document.getElementById('ma25v').textContent = fmt(lMa25);
+  document.getElementById('ma99v').textContent = fmt(lMa99);
 
   let supports = sr.filter(s=>s<last).sort((a,b)=>b-a).slice(0,3);
   let resistances = sr.filter(s=>s>last).sort((a,b)=>a-b).slice(0,3);
@@ -344,9 +421,15 @@ function render(bank){
 
   const lastRsi = rsiArr[n-1], lastMacd = macdLine[n-1], lastSignal = signal[n-1];
   let score = 0;
-  if(last>ma7[n-1]) score++; if(ma7[n-1]>ma25[n-1]) score++; if(ma25[n-1]>ma99[n-1]) score++;
-  if(lastMacd>lastSignal) score++; if(lastRsi>=45 && lastRsi<=70) score++;
-  if(lastRsi<30) score--; if(lastRsi>75) score--; if(lastMacd<lastSignal) score--; if(ma7[n-1]<ma25[n-1]) score--;
+  if(lMa7!=null && last>lMa7) score++;
+  if(lMa7!=null && lMa25!=null){ if(lMa7>lMa25) score++; else score--; }
+  if(lMa25!=null && lMa99!=null && lMa25>lMa99) score++;
+  if(lastMacd!=null && lastSignal!=null){ if(lastMacd>lastSignal) score++; else score--; }
+  if(lastRsi!=null){
+    if(lastRsi>=45 && lastRsi<=70) score++;
+    if(lastRsi<30) score--;
+    if(lastRsi>75) score--;
+  }
 
   let upP = Math.min(70,Math.max(15,40+score*8));
   let downP = Math.min(60,Math.max(10,30-score*7));
@@ -355,17 +438,24 @@ function render(bank){
   upP=Math.round(upP/tot*100); downP=Math.round(downP/tot*100); sideP=100-upP-downP;
 
   const trendStars = score>=3?5:score>=1?4:score>=-1?3:score>=-3?2:1;
-  const momStars = (lastMacd>lastSignal && lastRsi>55)?5:(lastMacd>lastSignal)?4:(lastRsi<35)?2:3;
-  const riskRaw = (lastRsi>75||lastRsi<20)?1:(lastRsi>68||lastRsi<28)?2:3;
+  const momStars = (lastMacd!=null && lastSignal!=null && lastMacd>lastSignal && lastRsi!=null && lastRsi>55)?5
+                   :(lastMacd!=null && lastSignal!=null && lastMacd>lastSignal)?4
+                   :(lastRsi!=null && lastRsi<35)?2:3;
+  const riskRaw = (lastRsi!=null && (lastRsi>75||lastRsi<20))?1:(lastRsi!=null && (lastRsi>68||lastRsi<28))?2:3;
   const riskStars = 5-riskRaw+1;
   const breakStars = ((resistances[0]-last)/last<0.03)?5:((resistances[0]-last)/last<0.06)?4:3;
 
+  const maCmp1 = (lMa7!=null && lMa25!=null) ? (lMa7>lMa25?'&gt;':'&lt;') : '·';
+  const maCmp2 = (lMa25!=null && lMa99!=null) ? (lMa25>lMa99?'&gt;':'&lt;') : '·';
+  const rsiTxt = lastRsi==null ? 'мэдээлэл дутуу' : (lastRsi>=40&&lastRsi<=60?'дунд':(lastRsi>60?'өндөр':'бага'))+' түвшинд ('+fmt(lastRsi,1)+')';
+  const macdTxt = (lastMacd==null || lastSignal==null) ? 'мэдээлэл дутуу' : (lastMacd>lastSignal?'эерэг (сигналаас дээш)':'сөрөг (сигналаас доош)');
+
   document.getElementById('techList').innerHTML = `
-    <li>MA7 ${ma7[n-1]>ma25[n-1]?'&gt;':'&lt;'} MA25 ${ma25[n-1]>ma99[n-1]?'&gt;':'&lt;'} MA99</li>
-    <li>RSI ${lastRsi>=40&&lastRsi<=60?'дунд':(lastRsi>60?'өндөр':'бага')} түвшинд (${fmt0(lastRsi)})</li>
-    <li>MACD ${lastMacd>lastSignal?'эерэг':'сөрөг'} бүсэд</li>
+    <li>MA7 ${maCmp1} MA25 ${maCmp2} MA99</li>
+    <li>RSI(14) ${rsiTxt}</li>
+    <li>MACD ${macdTxt}</li>
     <li>Үнэ ${fmt0(supports[0])}–${fmt0(resistances[0])}₮ хооронд хөдөлж байна</li>
-    <li>Давах ёстой түвшин: ${fmt0(resistances[0])}₮</li>`;
+    <li>Ойрын эсэргүүцэл: ${fmt0(resistances[0])}₮</li>`;
 
   document.getElementById('scenUp').innerHTML = `<b>А. Өсөх хувилбар <span class="pct">${upP}%</span></b>${fmt0(resistances[0])}₮-г давж ${fmt0(resistances[1])}–${fmt0(resistances[2])}₮ хүрэх магадлал`;
   document.getElementById('scenSide').innerHTML = `<b>Б. Хажуу хөдөлгөөн (тогтворжих) <span class="pct">${sideP}%</span></b>${fmt0(supports[0])}–${fmt0(resistances[0])}₮ хооронд ихээхэн өөрчлөгдөхгүй, хажуу тийш хэлбэлзэх магадлал`;
@@ -380,25 +470,30 @@ function render(bank){
     `<div class="lvl-row"><span>${i+1}-р дэмжлэг</span><b>${fmt0(s*0.98)} – ${fmt0(s)}₮</b></div>`).join('');
   document.getElementById('resList').innerHTML = resistances.map((r,i)=>
     `<div class="lvl-row"><span>${i+1}-р эсэргүүцэл</span><b>${fmt0(r)} – ${fmt0(r*1.02)}₮</b></div>`).join('');
+
+  // 52 долоо хоногийн (сүүлийн ~252 арилжааны өдөр) дээд ба доод
+  const w52 = Math.min(n, 252);
+  const hi52 = Math.max(...highs.slice(-w52));
+  const lo52 = Math.min(...lows.slice(-w52));
   document.getElementById('metricList').innerHTML = `
-    <div class="lvl-row"><span>MA7</span><b>${fmt(ma7[n-1])}</b></div>
-    <div class="lvl-row"><span>MA25</span><b>${fmt(ma25[n-1])}</b></div>
-    <div class="lvl-row"><span>MA99</span><b>${fmt(ma99[n-1])}</b></div>
-    <div class="lvl-row"><span>RSI(14)</span><b>${fmt(lastRsi)}</b></div>
-    <div class="lvl-row"><span>MACD</span><b>${fmt(lastMacd)}</b></div>
-    <div class="lvl-row"><span>Сигнал</span><b>${fmt(lastSignal)}</b></div>`;
+    <div class="lvl-row"><span>MA7 / MA25</span><b>${fmt(lMa7,1)} / ${fmt(lMa25,1)}</b></div>
+    <div class="lvl-row"><span>MA99</span><b>${fmt(lMa99,1)}</b></div>
+    <div class="lvl-row"><span>RSI(14, Wilder)</span><b>${fmt(lastRsi,1)}</b></div>
+    <div class="lvl-row"><span>MACD / Сигнал</span><b>${fmt(lastMacd,2)} / ${fmt(lastSignal,2)}</b></div>
+    <div class="lvl-row"><span>52 д.х. дээд / доод</span><b>${fmt0(hi52)} / ${fmt0(lo52)}₮</b></div>`;
 
   // ---- ECharts option ----
   const candleData = dates.map((_,i)=>[opens[i],closes[i],lows[i],highs[i]]);
   const upColor = '#26a65b', downColor='#e0455c';
+  const startPct = calcStartPct(n, currentRangeDays);
 
   const markAreas = [
-    {name:'ТОМ ЭСЭРГҮҮЦЭЛ', y0:resistances[2]*0.995, y1:resistances[2]*1.03, color:'rgba(224,69,92,.16)'},
-    {name:'ДАРААГИЙН ЭСЭРГҮҮЦЭЛ', y0:resistances[1]*0.995, y1:resistances[1]*1.025, color:'rgba(224,69,92,.16)'},
-    {name:'ОЙРЫН ЭСЭРГҮҮЦЭЛ', y0:resistances[0]*0.995, y1:resistances[0]*1.02, color:'rgba(232,177,58,.18)'},
-    {name:'ДЭМЖЛЭГИЙН БҮС', y0:supports[0]*0.98, y1:supports[0]*1.005, color:'rgba(79,143,240,.16)'},
-    {name:'ХҮЧТЭЙ ДЭМЖЛЭГ', y0:supports[1]*0.975, y1:supports[1]*1.0, color:'rgba(79,143,240,.16)'},
-    {name:'ГОЛ ДЭМЖЛЭГ (MA99)', y0:supports[2]*0.965, y1:supports[2]*0.995, color:'rgba(38,166,91,.16)'},
+    {name:'ТОМ ЭСЭРГҮҮЦЭЛ', y0:resistances[2]*0.995, y1:resistances[2]*1.03, color:'rgba(224,69,92,.14)'},
+    {name:'ДАРААГИЙН ЭСЭРГҮҮЦЭЛ', y0:resistances[1]*0.995, y1:resistances[1]*1.025, color:'rgba(224,69,92,.14)'},
+    {name:'ОЙРЫН ЭСЭРГҮҮЦЭЛ', y0:resistances[0]*0.995, y1:resistances[0]*1.02, color:'rgba(232,177,58,.16)'},
+    {name:'ДЭМЖЛЭГИЙН БҮС', y0:supports[0]*0.98, y1:supports[0]*1.005, color:'rgba(79,143,240,.14)'},
+    {name:'ХҮЧТЭЙ ДЭМЖЛЭГ', y0:supports[1]*0.975, y1:supports[1]*1.0, color:'rgba(79,143,240,.14)'},
+    {name:'ГОЛ ДЭМЖЛЭГ', y0:supports[2]*0.965, y1:supports[2]*0.995, color:'rgba(38,166,91,.14)'},
   ];
 
   const option = {
@@ -407,9 +502,9 @@ function render(bank){
     textStyle:{color:'#c7d2e0', fontFamily:'Segoe UI, sans-serif'},
     grid:[
       {left:60,right:20,top:20,height:'42%'},
-      {left:60,right:20,top:'46%',height:'12%'},
-      {left:60,right:20,top:'61%',height:'14%'},
-      {left:60,right:20,top:'79%',height:'16%'},
+      {left:60,right:20,top:'46%',height:'11%'},
+      {left:60,right:20,top:'60%',height:'14%'},
+      {left:60,right:20,top:'77%',height:'15%'},
     ],
     axisPointer:{link:[{xAxisIndex:'all'}]},
     xAxis:[
@@ -425,16 +520,19 @@ function render(bank){
       {scale:true,gridIndex:3,axisLabel:{color:'#8b9bb0',fontSize:10},splitLine:{lineStyle:{color:'#232e40'}}},
     ],
     dataZoom:[
-      {type:'inside', xAxisIndex:[0,1,2,3], start:60, end:100},
-      {type:'slider', xAxisIndex:[0,1,2,3], top:'97%', height:14, textStyle:{color:'#8b9bb0'}},
+      {type:'inside', xAxisIndex:[0,1,2,3], start:startPct, end:100},
+      {type:'slider', xAxisIndex:[0,1,2,3], top:'95.5%', height:16, textStyle:{color:'#8b9bb0'}},
     ],
     tooltip:{trigger:'axis',axisPointer:{type:'cross'},backgroundColor:'#1c2635',borderColor:'#3a4863',
       textStyle:{color:'#e7edf5',fontSize:11},
       formatter:function(params){
+        if(!params || !params.length) return '';
         const i = params[0].dataIndex;
-        let s = `<b>${dates[i]}</b><br/>Нээлт: ${fmt(opens[i],1)}  Хаалт: ${fmt(closes[i],1)}<br/>Дээд: ${fmt(highs[i],1)}  Доод: ${fmt(lows[i],1)}<br/>Volume: ${fmt0(vols[i])}`;
-        if(ma7[i]!=null) s += `<br/>MA7: ${fmt(ma7[i])}  MA25: ${fmt(ma25[i])}`;
-        if(rsiArr[i]!=null) s += `<br/>RSI: ${fmt(rsiArr[i])}`;
+        let s = `<b>${dates[i]}</b><br/>Нээлт: ${fmt(opens[i],1)} &nbsp;Хаалт: ${fmt(closes[i],1)}<br/>Дээд: ${fmt(highs[i],1)} &nbsp;Доод: ${fmt(lows[i],1)}<br/>Эзлэхүүн: ${fmt0(vols[i])}`;
+        if(ma7[i]!=null || ma25[i]!=null || ma99[i]!=null)
+          s += `<br/>MA7: ${fmt(ma7[i],1)} &nbsp;MA25: ${fmt(ma25[i],1)} &nbsp;MA99: ${fmt(ma99[i],1)}`;
+        if(rsiArr[i]!=null) s += `<br/>RSI(14): ${fmt(rsiArr[i],1)}`;
+        if(macdLine[i]!=null) s += ` &nbsp;MACD: ${fmt(macdLine[i],2)} / ${fmt(signal[i],2)}`;
         return s;
       }},
     series:[
@@ -458,7 +556,7 @@ function render(bank){
       {type:'bar',data:vols.map((v,i)=>({value:v,itemStyle:{color: closes[i]>=opens[i]?upColor:downColor}})),xAxisIndex:1,yAxisIndex:1},
       {type:'line',data:rsiArr,xAxisIndex:2,yAxisIndex:2,showSymbol:false,lineStyle:{width:1.3,color:'#a35fd1'},
         markLine:{silent:true,symbol:'none',lineStyle:{type:'dashed',color:'#555'},data:[{yAxis:70,lineStyle:{color:'#e0455c'}},{yAxis:30,lineStyle:{color:'#8b9bb0'}},{yAxis:50}]}},
-      {type:'bar',data:hist.map(v=>({value:v,itemStyle:{color:v>=0?upColor:downColor}})),xAxisIndex:3,yAxisIndex:3,barWidth:'60%'},
+      {type:'bar',data:hist.map(v=>({value:v,itemStyle:{color:(v!=null && v>=0)?upColor:downColor}})),xAxisIndex:3,yAxisIndex:3,barWidth:'60%'},
       {type:'line',data:macdLine,xAxisIndex:3,yAxisIndex:3,showSymbol:false,lineStyle:{width:1.2,color:'#4f8ff0'}},
       {type:'line',data:signal,xAxisIndex:3,yAxisIndex:3,showSymbol:false,lineStyle:{width:1.2,color:'#e0455c'}},
     ]
@@ -467,23 +565,58 @@ function render(bank){
 }
 
 function renderFundTable(){
+  const asOfDates = BANKS.map(b=>FUND[b] && FUND[b].as_of).filter(Boolean).sort();
+  const latestFundDate = asOfDates.length ? asOfDates[asOfDates.length-1] : '—';
+  const priceDates = BANKS.map(b=>PRICE[b] && PRICE[b].date && PRICE[b].date[PRICE[b].date.length-1]).filter(Boolean).sort();
+  const latestPriceDate = priceDates.length ? priceDates[priceDates.length-1] : '—';
+  const ownDates = BANKS.map(b=>FUND[b] && FUND[b].ownership_as_of).filter(Boolean).sort();
+  const latestOwnDate = ownDates.length ? ownDates[ownDates.length-1] : null;
+
+  document.getElementById('fundTitle').textContent =
+    `5 банкны суурь үнэлгээ ба эзэмшлийн харьцуулалт (${latestFundDate} санхүү, ${latestPriceDate} ханш)`;
+
   const rows = BANKS.map(b=>{
-    const f = FUND[b];
-    const last = PRICE[b].close[PRICE[b].close.length-1];
-    return `<tr><td>${b}</td><td>${fmt0(last)}₮</td><td>${fmt0(f.eps)}₮</td><td>${fmt0(f.bvps)}₮</td>
-      <td>${f.eps>0?(last/f.eps).toFixed(2)+'x':'—'}</td><td>${f.bvps>0?(last/f.bvps).toFixed(2)+'x':'—'}</td><td>${fmt0(f.ttm_profit)} сая₮</td><td>${fmt0(f.equity)} сая₮</td></tr>`;
+    const f = FUND[b] || {};
+    const pArr = PRICE[b] && PRICE[b].close;
+    const last = pArr && pArr.length ? pArr[pArr.length-1] : null;
+    const pe = (last!=null && f.eps>0) ? (last/f.eps).toFixed(2)+'x' : '—';
+    const pb = (last!=null && f.bvps>0) ? (last/f.bvps).toFixed(2)+'x' : '—';
+    const ff = f.free_float!=null ? fmtPct(f.free_float, 2) : '—';
+    const holders = (f.holders_over5!=null || f.holders_under5!=null)
+      ? `${fmt0(f.holders_over5)} / ${fmt0(f.holders_under5)}` : '—';
+    return `<tr data-bank="${b}"><td>${b}</td><td>${fmt0(last)}₮</td><td>${fmt(f.eps,1)}₮</td><td>${fmt(f.bvps,1)}₮</td>
+      <td>${pe}</td><td>${pb}</td><td>${fmt0(f.ttm_profit)} сая₮</td><td>${fmt0(f.equity)} сая₮</td>
+      <td>${ff}</td><td>${holders}</td></tr>`;
   }).join('');
+
   document.getElementById('fundTable').innerHTML = `
-    <tr><th>Банк</th><th>Ханш</th><th>EPS (TTM)</th><th>BVPS</th><th>P/E</th><th>P/B</th><th>TTM цэвэр ашиг</th><th>Өөрийн хөрөнгө</th></tr>
-    ${rows}`;
+    <thead><tr><th>Банк</th><th>Ханш</th><th>EPS (TTM)</th><th>BVPS</th><th>P/E</th><th>P/B</th><th>TTM цэвэр ашиг</th><th>Өөрийн хөрөнгө</th><th>Чөлөөт эргэлт</th><th>Эзэмшигч (5%+ / 5%-)</th></tr></thead>
+    <tbody>${rows}</tbody>`;
+
+  document.querySelectorAll('#fundTable tbody tr').forEach(tr=>{
+    tr.onclick = ()=>render(tr.dataset.bank);
+  });
+
+  document.getElementById('fundNote').textContent =
+    `Тайлбар: EPS = сүүлийн 4 улирлын (TTM) цэвэр ашиг / гаргасан хувьцаа; BVPS = өөрийн хөрөнгө / гаргасан хувьцаа; `
+    + (latestOwnDate ? `Чөлөөт эргэлт (5%-иас доош) ба эзэмшигчдийн тоо: ҮЦТХТ төвлөрлийн судалгаа (${latestOwnDate}). ` : '')
+    + `Мөр дээр дарж тухайн банкны графикийг харна уу.`;
 }
 
 const tabsEl = document.getElementById('tabs');
 BANKS.forEach(b=>{
   const t = document.createElement('div');
-  t.className = 'tab'; t.textContent = b; t.dataset.bank = b;
+  t.className = 'tab'; t.textContent = b; t.dataset.bank = b; t.setAttribute('role', 'tab');
   t.onclick = ()=>render(b);
   tabsEl.appendChild(t);
+});
+
+document.querySelectorAll('#rangeBtns .rbtn').forEach(btn=>{
+  btn.onclick = ()=>{
+    currentRangeDays = Number(btn.dataset.days) || 0;
+    document.querySelectorAll('#rangeBtns .rbtn').forEach(x=>x.classList.toggle('active', x===btn));
+    render(currentBank);
+  };
 });
 
 renderFundTable();
