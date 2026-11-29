@@ -41,6 +41,12 @@ TICKER = "TRANS"
 SITE = "https://transbank.mn"
 PATH = "about-us/financial-information/quarterly-financial-statements"
 PAGES = [f"{SITE}/mn/{PATH}", f"{SITE}/{PATH}"]
+WP_API = f"{SITE}/wp/wp-json/wp/v2"
+WP_CAT_PAGES = [
+    f"{SITE}/wp/mn/category/{PATH}",
+    f"{SITE}/wp/category/{PATH}",
+    f"{SITE}/wp/cn/category/{PATH}",
+]
 KNOWN_BUILD_ID = "BzpLK5GdUFXH15MmVUYUp"        # 2026/11-д ажиглагдсан — зөвхөн нөөц
 HEADERS = {
     "accept": "text/html,application/json;q=0.9,*/*;q=0.8",
@@ -203,12 +209,104 @@ def extract_files(props) -> list[dict]:
     return found
 
 
+def _extract_html_files(html_text: str, base_url: str = SITE) -> list[dict]:
+    """HTML холбоос (<a href>) болон Next.js App Router RSC payload (__next_f)-аас
+    .pdf/.xlsx/.xls файлуудыг татаж авна."""
+    from bs4 import BeautifulSoup
+    found, seen = [], set()
+
+    def add(url: str, ctx_txt: str):
+        url = url.strip().replace("\\/", "/")
+        if not url:
+            return
+        if url.startswith("//"):
+            url = "https:" + url
+        elif not url.startswith("http"):
+            url = urljoin(base_url + "/", url.lstrip("/"))
+        if url in seen or not FILE_EXT_RE.search(url):
+            return
+        seen.add(url)
+        found.append({"url": url, "ctx": [ctx_txt] if ctx_txt else [], "explicit": None})
+
+    soup = BeautifulSoup(html_text or "", "html.parser")
+    for a in soup.find_all("a", href=True):
+        href = a.get("href") or ""
+        if FILE_EXT_RE.search(href):
+            parent_txt = a.parent.get_text(" ", strip=True)[:200] if a.parent else ""
+            ctx_txt = (a.get_text(" ", strip=True) + " | " + parent_txt).strip(" |")
+            add(href, ctx_txt)
+    for m in re.findall(r"""https?://[^\s"'<>\\]+?\.(?:pdf|xlsx|xls)(?:\?[^\s"'<>\\]*)?""", html_text or "", re.I):
+        add(m, "")
+    for m in re.findall(r"""(?:/wp/wp-content/uploads/|/uploads/)[^\s"'<>\\]+?\.(?:pdf|xlsx|xls)(?:\?[^\s"'<>\\]*)?""", html_text or "", re.I):
+        add(m, "")
+    return found
+
+
+def _fetch_wp_fallback_files() -> list[dict]:
+    """Next.js pageProps файлгүй үед transbank.mn/wp WordPress REST API болон ангиллын
+    хуудаснаас тайлангийн файлуудыг олно."""
+    found, seen = [], set()
+
+    def merge_files(items: list[dict]):
+        for it in items:
+            if it["url"] not in seen:
+                seen.add(it["url"])
+                found.append(it)
+
+    # 1. WordPress REST API: quarterly-financial-statements ангилал
+    try:
+        cats = http_get(f"{WP_API}/categories?slug=quarterly-financial-statements&per_page=10", timeout=30).json()
+        if isinstance(cats, list):
+            for c in cats:
+                cid = c.get("id")
+                if not cid:
+                    continue
+                posts = http_get(f"{WP_API}/posts?categories={cid}&per_page=20", timeout=30).json()
+                if isinstance(posts, list):
+                    for p in posts:
+                        title = re.sub(r"<[^>]+>", "", (p.get("title") or {}).get("rendered", ""))
+                        content = (p.get("content") or {}).get("rendered", "")
+                        for f in _extract_html_files(content, SITE):
+                            if title:
+                                f["ctx"] = [title] + f["ctx"]
+                            merge_files([f])
+    except Exception:  # noqa: BLE001
+        pass
+
+    # 2. WordPress ангиллын HTML хуудас болон Next.js хуудасны шууд HTML/RSC
+    if not found:
+        for url in (*WP_CAT_PAGES, *PAGES):
+            try:
+                html_text = http_get(url, timeout=30).text
+            except Exception:  # noqa: BLE001
+                continue
+            merge_files(_extract_html_files(html_text, SITE))
+            if found:
+                break
+    return found
+
+
 def list_reports(props: dict | None = None) -> list[dict]:
     """Улирлыг: файлын нэр > бүтэцлэгдсэн explicit (year/quarter) > ойрын эцэг объектын текст
-    дарааллаар тодорхойлно."""
-    props = props if props is not None else fetch_page_props()[0]
+    дарааллаар тодорхойлно. Next.js pageProps хоосон/файлгүй бол /wp/ WordPress нөөцийг шалгана."""
+    live = props is None
+    files: list[dict] = []
+    if live:
+        try:
+            props, _ = fetch_page_props()
+            files = extract_files(props)
+        except Exception as e:  # noqa: BLE001
+            print(f"  ⚠ Транс банк Next.js pageProps: {e} — WordPress нөөц шалгаж байна")
+            props = {}
+        if not files:
+            files = _fetch_wp_fallback_files()
+            if not files and isinstance(props, dict):
+                print(f"  ℹ Транс банк pageProps түлхүүрүүд: {list(props.keys())[:10]}")
+    else:
+        files = extract_files(props)
+
     out = []
-    for f in extract_files(props):
+    for f in files:
         name = unquote(Path(f["url"].split("?")[0]).name)
         period = common.detect_period(name) or f["explicit"]
         if not period:
@@ -226,7 +324,6 @@ def list_reports(props: dict | None = None) -> list[dict]:
         })
     out.sort(key=lambda r: r["period"] or (0, 0), reverse=True)
     return out
-
 
 def _has_files(props) -> bool:
     return bool(extract_files(props))

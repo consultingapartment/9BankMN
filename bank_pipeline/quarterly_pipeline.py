@@ -99,6 +99,19 @@ def _atomic_write_text(path: Path, text: str) -> None:
 XLS_RE = re.compile(r"\.xlsx?(?:$|\?)", re.I)
 
 
+def _extract_xls_from_node(node) -> list[str]:
+    """DOM зангилаанаас .xls/.xlsx холбоосуудыг href болон data-* аттрибутаас цуглуулна."""
+    found = []
+    if node is None:
+        return found
+    for el in node.find_all(True):
+        for attr in ("href", "data-href", "data-url", "data-file"):
+            v = el.get(attr)
+            if isinstance(v, str) and XLS_RE.search(v) and v not in found:
+                found.append(v)
+    return found
+
+
 def discover_mse(company_id: int) -> dict | None:
     """open.mse.mn-ээс сүүлийн улирал + тухайн блокийн .xls/.xlsx хавсралтууд.
     bot.safe_get() нь X-Session-Token + 403 SESSION_REQUIRED шинэчлэлтийг автоматаар хийнэ."""
@@ -113,7 +126,14 @@ def discover_mse(company_id: int) -> dict | None:
         m = re.search(r"(\d{4})\s*Он\s*(\d)\s*Улирал", text, re.I)
         if not m:
             continue
-        links = [a["href"] for a in blk.find_all("a", href=True) if XLS_RE.search(a["href"])]
+        links = _extract_xls_from_node(blk)
+        if not links:
+            # Accordion толгой + зэргэлдээ биеийн div эсвэл эцэг карт дотор холбоос байх тохиолдол
+            sib = blk.find_next_sibling()
+            if sib is not None and not (sib.get("class") and "finance-report-item" in sib.get("class")):
+                links = _extract_xls_from_node(sib)
+        if not links and blk.parent is not None and len(blk.parent.select(".finance-report-item")) == 1:
+            links = _extract_xls_from_node(blk.parent)
         blocks.append(((int(m.group(1)), int(m.group(2))), text, links))
     if not blocks:
         return None
@@ -127,11 +147,19 @@ def discover_mse(company_id: int) -> dict | None:
                 if full not in links:
                     links.append(full)
     if not links:
-        all_links = re.findall(r'href=["\']([^"\']*\.xlsx?(?:\?[^"\']*)?)["\']', resp.text, re.I)
-        links = [(l if l.startswith("http") else urljoin(bot.BASE_URL + "/", l)) for l in all_links[:1]]
-        log("  ⚠ Блок доторх холбоос олдсонгүй — хуудасны эхний холбоосыг авав (огноогоор шалгана)")
+        all_links = []
+        for raw_l in re.findall(r"""(?:href|data-url|data-href|data-file)=["']([^"']*\.xlsx?(?:\?[^"']*)?)["']""", resp.text, re.I):
+            full = raw_l if raw_l.startswith("http") else urljoin(bot.BASE_URL + "/", raw_l)
+            if full not in all_links:
+                all_links.append(full)
+        # Эхний 5 хүртэлх өөр .xls/.xlsx холбоосыг авч, доторх бодит огноогоор нь шүүнэ
+        # (эхнийх нь өмнөх оны аудитын тайлан байх үед 2-р/3-р нь тухайн улирал байж болно)
+        links = all_links[:5]
+        if links:
+            log(f"  ⚠ Блок доторх .xls/.xlsx холбоос олдсонгүй — хуудасны эхний {len(links)} холбоосыг огноогоор шалгана")
+        else:
+            log("  ⚠ Хуудас дээр .xls/.xlsx холбоос олдсонгүй (зөвхөн HTML/PDF байж болзошгүй)")
     return {"period": top, "heading": " | ".join(heads), "links": links}
-
 
 def archive_bytes(content: bytes, ext: str, period, bank: str, root: Path) -> tuple[Path, str]:
     sha = hashlib.sha256(content).hexdigest()
