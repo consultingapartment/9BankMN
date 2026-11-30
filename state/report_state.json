@@ -14,5 +14,13 @@
    "path": "reports/2026Q3/BOGD_b8b0540abd.html",
    "baseline": true
   }
+ },
+ "Капитрон": {
+  "2026Q3": {
+   "sha": "36df87a83145cbe7a137a5fce06e46c7be5293a1f92733c7d4419987ceb13aa8",
+   "url": "https://www.capitronbank.mn/admin//wp-json/wp/v2/posts/19099",
+   "path": "reports/2026Q3/CAPITRON_36df87a831.html",
+   "ingested": "2026-11-30T09:57:25"
+  }
  }
 }
